@@ -42,6 +42,8 @@ struct Cli {
     help: bool,
     input: Option<PathBuf>,
     output: Option<PathBuf>,
+    output_set: bool,
+    out_dir: Option<PathBuf>,
     font: Option<PathBuf>,
     fallback_fonts: Vec<PathBuf>,
     calibration: bool,
@@ -85,6 +87,8 @@ impl Default for Cli {
             help: false,
             input: None,
             output: None,
+            output_set: false,
+            out_dir: None,
             font: None,
             fallback_fonts: Vec::new(),
             calibration: false,
@@ -135,6 +139,7 @@ panache-plot — Panache 无头写字机离线排版 CLI（纯离线生成，不
   -h, --help                         显示本帮助并退出
   -i, --input <path|->               输入 Markdown/LaTeX/.docx/.pdf 文件（默认 -，读取 stdin）
   -o, --output <path|->              输出路径（默认 -，写入 stdout，无杂讯日志）
+  --out-dir <dir>                    单次排版批量导出全部页面到目录（含 manifest.json；不可与 -o / --page 联用）
   --font <path>                      主字库路径（.ttf/.otf/.svg 单线字体；非标定模式必填）
   --fallback-font <path>             回退字库路径，可重复指定（如为 .svg 单线字挂载中文字库）
   --raw                              跳过 Markdown/LaTeX 预处理，按引擎内部标记或文档提取原文直传
@@ -155,7 +160,7 @@ panache-plot — Panache 无头写字机离线排版 CLI（纯离线生成，不
   --mode <hybrid|centerline>         轨迹提取模式（默认 hybrid）
   --compensation <off|light|full>    笔宽补偿等级（默认 off）
   --page <N>                         导出指定页码（1-based，单页格式默认 1）
-  --all-pages                        导出全部页面（仅支持 json 与 wsproj）
+  --all-pages                        导出全部页面（仅支持 json 与 wsproj，或配合 --out-dir）
 
 格式与机床选项:
   --svg-grouping <g>                 blocks | by-color | by-kind（默认 blocks）
@@ -248,7 +253,11 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Cli, String> {
                 return Ok(cli);
             }
             "-i" | "--input" => cli.input = parse_path_arg(next_value(&mut args, &flag)?),
-            "-o" | "--output" => cli.output = parse_path_arg(next_value(&mut args, &flag)?),
+            "-o" | "--output" => {
+                cli.output = parse_path_arg(next_value(&mut args, &flag)?);
+                cli.output_set = true;
+            }
+            "--out-dir" => cli.out_dir = Some(PathBuf::from(next_value(&mut args, &flag)?)),
             "--font" => cli.font = Some(PathBuf::from(next_value(&mut args, &flag)?)),
             "--fallback-font" => {
                 cli.fallback_fonts
@@ -482,7 +491,7 @@ fn resolve_height_mm(cli: &Cli) -> f64 {
 }
 
 fn build_options(cli: &Cli) -> Options {
-    let selected_page = if cli.all_pages {
+    let selected_page = if cli.all_pages || cli.out_dir.is_some() {
         None
     } else {
         Some(cli.page.unwrap_or(1))
@@ -532,6 +541,17 @@ fn validate_cli(cli: &Cli) -> Result<(), String> {
     {
         return Err("--max-segment-mm 须在 0.1 到 50 mm 之间".to_owned());
     }
+    if let Some(dir) = &cli.out_dir
+        && dir.as_os_str().is_empty()
+    {
+        return Err("--out-dir 不能为空".to_owned());
+    }
+    if cli.out_dir.is_some() && cli.output_set {
+        return Err("--out-dir 与 -o/--output 不能同时使用".to_owned());
+    }
+    if cli.out_dir.is_some() && cli.page.is_some() {
+        return Err("--out-dir 会导出全部页面，不能与 --page 同时使用".to_owned());
+    }
     if cli.all_pages && cli.page.is_some() {
         return Err("--all-pages 与 --page 不能同时使用".to_owned());
     }
@@ -543,9 +563,9 @@ fn validate_cli(cli: &Cli) -> Result<(), String> {
             | OutputFormat::FramePauseGcode
             | OutputFormat::Hpgl
     );
-    if cli.all_pages && single_page_format {
+    if cli.all_pages && cli.out_dir.is_none() && single_page_format {
         return Err(
-            "单页格式（svg / gcode / frame-gcode / frame-pause-gcode / hpgl）不支持 --all-pages，请改用 --page <N> 或切换为 json / wsproj"
+            "单页格式（svg / gcode / frame-gcode / frame-pause-gcode / hpgl）不支持 --all-pages，请改用 --page <N>、--out-dir <dir> 或切换为 json / wsproj"
                 .to_owned(),
         );
     }
@@ -709,6 +729,64 @@ fn write_output_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn write_batch_atomic(dir: &Path, items: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(items.len());
+    for (idx, (name, bytes)) in items.iter().enumerate() {
+        let target = dir.join(name);
+        let tmp = dir.join(format!(".panache-plot-{}-{nanos}-{idx}.tmp", process::id()));
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(bytes)?;
+                f.flush()
+            });
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            for (prev_tmp, _) in staged {
+                let _ = fs::remove_file(prev_tmp);
+            }
+            return Err(format!("写入临时文件 {} 失败: {err}", tmp.display()));
+        }
+        staged.push((tmp, target));
+    }
+    for (idx, (tmp, target)) in staged.iter().enumerate() {
+        if let Err(err) = fs::rename(tmp, target) {
+            for (rem_tmp, _) in &staged[idx..] {
+                let _ = fs::remove_file(rem_tmp);
+            }
+            return Err(format!("替换输出文件 {} 失败: {err}", target.display()));
+        }
+    }
+    Ok(())
+}
+
+fn fiducial_stats_suffix(
+    spec: Option<CalibrationSpec>,
+    format: OutputFormat,
+    origin: GcodeOrigin,
+) -> String {
+    let Some(spec) = spec else {
+        return String::new();
+    };
+    let (fa, fb) = if matches!(format, OutputFormat::Svg | OutputFormat::Json) {
+        spec.fiducials_top_left_mm()
+    } else {
+        match origin {
+            GcodeOrigin::BottomLeft => spec.fiducials_bottom_left_mm(),
+            GcodeOrigin::TopLeft => spec.fiducials_top_left_mm(),
+        }
+    };
+    format!(
+        " fiducial_a_mm={:.3},{:.3} fiducial_b_mm={:.3},{:.3}",
+        fa[0], fa[1], fb[0], fb[1]
+    )
+}
+
 fn build_gcode_config(cli: &Cli) -> GcodeConfig {
     let lift = if cli.servo_lift {
         PenLift::Servo {
@@ -797,14 +875,18 @@ fn run(cli: &Cli) -> Result<(), (u8, String)> {
             .line_spacing
             .unwrap_or_else(|| (cli.font_size * 1.85).round());
         let options = build_options(cli);
-        let plotter_format = match cli.format {
-            OutputFormat::Wsproj => writerstudio::PlotterFormat::Wsproj,
-            OutputFormat::Svg => writerstudio::PlotterFormat::Svg,
-            OutputFormat::Json => writerstudio::PlotterFormat::Json,
-            OutputFormat::Gcode | OutputFormat::FrameGcode | OutputFormat::FramePauseGcode => {
-                writerstudio::PlotterFormat::Gcode
+        let plotter_format = if cli.out_dir.is_some() {
+            writerstudio::PlotterFormat::Wsproj
+        } else {
+            match cli.format {
+                OutputFormat::Wsproj => writerstudio::PlotterFormat::Wsproj,
+                OutputFormat::Svg => writerstudio::PlotterFormat::Svg,
+                OutputFormat::Json => writerstudio::PlotterFormat::Json,
+                OutputFormat::Gcode | OutputFormat::FrameGcode | OutputFormat::FramePauseGcode => {
+                    writerstudio::PlotterFormat::Gcode
+                }
+                OutputFormat::Hpgl => writerstudio::PlotterFormat::Hpgl,
             }
-            OutputFormat::Hpgl => writerstudio::PlotterFormat::Hpgl,
         };
         let params = Parameters {
             width: Some(canvas_w),
@@ -842,6 +924,145 @@ fn run(cli: &Cli) -> Result<(), (u8, String)> {
         };
         writerstudio::generate(&request, options, &cancel, |_| Ok(())).map_err(map_core_error)?
     };
+
+    if let Some(out_dir) = &cli.out_dir {
+        let format_name = match cli.format {
+            OutputFormat::Json => "json",
+            OutputFormat::Gcode => "gcode",
+            OutputFormat::FrameGcode => "frame-gcode",
+            OutputFormat::FramePauseGcode => "frame-pause-gcode",
+            OutputFormat::Hpgl => "hpgl",
+            OutputFormat::Svg => "svg",
+            OutputFormat::Wsproj => "wsproj",
+        };
+        let round4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let pages = book.pages();
+        let default_gcode = GcodeConfig::default();
+        let est_cfg = if matches!(cli.format, OutputFormat::Json | OutputFormat::Wsproj) {
+            &default_gcode
+        } else {
+            &gcode_cfg
+        };
+        let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut files = Vec::new();
+        let mut total_bytes = 0usize;
+        match cli.format {
+            OutputFormat::Json | OutputFormat::Wsproj => {
+                let mut buf = Vec::new();
+                let filename = if cli.format == OutputFormat::Json {
+                    book.write_plotter_json_with_max_segment(cli.max_segment_mm, &mut buf, &cancel)
+                        .map_err(|e| (1, e.to_string()))?;
+                    "book.plotter.json"
+                } else {
+                    book.write(&mut buf, &cancel)
+                        .map_err(|e| (1, e.to_string()))?;
+                    "book.wsproj"
+                };
+                total_bytes += buf.len();
+                let strokes: usize = pages.iter().map(|p| p.stroke_count()).sum();
+                let native: usize = pages.iter().map(|p| p.native_strokes()).sum();
+                let pen_down_mm: f64 = pages.iter().map(|p| p.travel_mm()).sum();
+                let air_travel_mm: f64 = pages.iter().map(|p| p.air_travel_mm()).sum();
+                let est_s: f64 = pages
+                    .iter()
+                    .map(|p| p.estimate_duration_seconds(est_cfg))
+                    .sum();
+                staged_files.push((filename.to_owned(), buf));
+                files.push(serde_json::json!({
+                    "file": filename,
+                    "pages": pages.len(),
+                    "strokes": strokes,
+                    "native_strokes": native,
+                    "pen_down_mm": round4(pen_down_mm),
+                    "air_travel_mm": round4(air_travel_mm),
+                    "estimated_seconds": round1(est_s),
+                }));
+            }
+            OutputFormat::Svg
+            | OutputFormat::Gcode
+            | OutputFormat::FrameGcode
+            | OutputFormat::FramePauseGcode
+            | OutputFormat::Hpgl => {
+                let ext = match cli.format {
+                    OutputFormat::Svg => "svg",
+                    OutputFormat::Hpgl => "hpgl",
+                    _ => "gcode",
+                };
+                for (idx, p) in pages.iter().enumerate() {
+                    let mut buf = Vec::new();
+                    match cli.format {
+                        OutputFormat::Svg => book
+                            .write_svg_with_grouping(idx, cli.svg_grouping, &mut buf, &cancel)
+                            .map_err(|e| (1, e.to_string()))?,
+                        OutputFormat::Hpgl => book
+                            .write_hpgl(idx, &hpgl_cfg, &mut buf, &cancel)
+                            .map_err(|e| (1, e.to_string()))?,
+                        _ => book
+                            .write_gcode(idx, &gcode_cfg, &mut buf, &cancel)
+                            .map_err(|e| (1, e.to_string()))?,
+                    }
+                    let [pen_down_mm, air_travel_mm] = if matches!(
+                        cli.format,
+                        OutputFormat::Gcode
+                            | OutputFormat::FrameGcode
+                            | OutputFormat::FramePauseGcode
+                            | OutputFormat::Hpgl
+                    ) {
+                        p.effective_travel_mm(&gcode_cfg)
+                    } else {
+                        [p.travel_mm(), p.air_travel_mm()]
+                    };
+                    let filename = format!("page-{:03}.{ext}", idx + 1);
+                    total_bytes += buf.len();
+                    staged_files.push((filename.clone(), buf));
+                    files.push(serde_json::json!({
+                        "page": idx + 1,
+                        "file": filename,
+                        "strokes": p.stroke_count(),
+                        "native_strokes": p.native_strokes(),
+                        "pen_down_mm": round4(pen_down_mm),
+                        "air_travel_mm": round4(air_travel_mm),
+                        "estimated_seconds": round1(p.estimate_duration_seconds(est_cfg)),
+                    }));
+                }
+            }
+        }
+        let manifest = serde_json::json!({
+            "format": format_name,
+            "width_mm": round4(cli.width_mm),
+            "height_mm": round4(height_mm),
+            "pen_mm": round4(cli.pen_mm),
+            "pages": pages.len(),
+            "files": files,
+        });
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&manifest).map_err(|e| (1, e.to_string()))?;
+        staged_files.push(("manifest.json".to_owned(), manifest_bytes));
+        fs::create_dir_all(out_dir)
+            .map_err(|e| (1, format!("创建输出目录 {} 失败: {e}", out_dir.display())))?;
+        write_batch_atomic(out_dir, &staged_files).map_err(|e| (1, e))?;
+        if cli.stats {
+            let strokes: usize = pages.iter().map(|p| p.stroke_count()).sum();
+            let native: usize = pages.iter().map(|p| p.native_strokes()).sum();
+            let est_s: f64 = pages
+                .iter()
+                .map(|p| p.estimate_duration_seconds(est_cfg))
+                .sum();
+            let suffix = fiducial_stats_suffix(cal_spec, cli.format, cli.origin);
+            let _ = writeln!(
+                io::stderr(),
+                "pages={} strokes={} native={} bytes={} est_seconds={:.1} out_dir={}{suffix}",
+                pages.len(),
+                strokes,
+                native,
+                total_bytes,
+                est_s,
+                out_dir.display()
+            );
+        }
+        return Ok(());
+    }
 
     let mut out = Vec::new();
     match cli.format {
@@ -884,39 +1105,16 @@ fn run(cli: &Cli) -> Result<(), (u8, String)> {
             .iter()
             .map(|p| p.estimate_duration_seconds(&gcode_cfg))
             .sum();
-        if let Some(spec) = cal_spec {
-            let (fa, fb) = if matches!(cli.format, OutputFormat::Svg | OutputFormat::Json) {
-                spec.fiducials_top_left_mm()
-            } else {
-                match cli.origin {
-                    GcodeOrigin::BottomLeft => spec.fiducials_bottom_left_mm(),
-                    GcodeOrigin::TopLeft => spec.fiducials_top_left_mm(),
-                }
-            };
-            let _ = writeln!(
-                io::stderr(),
-                "pages={} strokes={} native={} bytes={} est_seconds={:.1} fiducial_a_mm={:.3},{:.3} fiducial_b_mm={:.3},{:.3}",
-                pages.len(),
-                strokes,
-                native,
-                out.len(),
-                est_s,
-                fa[0],
-                fa[1],
-                fb[0],
-                fb[1]
-            );
-        } else {
-            let _ = writeln!(
-                io::stderr(),
-                "pages={} strokes={} native={} bytes={} est_seconds={:.1}",
-                pages.len(),
-                strokes,
-                native,
-                out.len(),
-                est_s
-            );
-        }
+        let suffix = fiducial_stats_suffix(cal_spec, cli.format, cli.origin);
+        let _ = writeln!(
+            io::stderr(),
+            "pages={} strokes={} native={} bytes={} est_seconds={:.1}{suffix}",
+            pages.len(),
+            strokes,
+            native,
+            out.len(),
+            est_s
+        );
     }
     Ok(())
 }

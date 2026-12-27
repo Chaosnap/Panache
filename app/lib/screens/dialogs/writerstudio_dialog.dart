@@ -13,7 +13,7 @@ import '../../services/workspace.dart';
 import '../../theme/nouveau_ornament.dart';
 import '../../widgets/writerstudio_preview.dart';
 
-enum _Correction { width, page }
+enum _Correction { width, pen, page }
 
 class _Notice {
   const _Notice(
@@ -186,7 +186,9 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
   // keep the stop control available, including after a failed attempt.
   bool get _awaitingStop => _w.busy && _w.phase == 'cancelling';
   bool get _working => _generating || _awaitingStop;
-  final _widthFocus = FocusNode(), _pageFocus = FocusNode();
+  final _widthFocus = FocusNode(),
+      _penFocus = FocusNode(),
+      _pageFocus = FocusNode();
   _Notice? _error;
   ({
     WriterStudioRequest request,
@@ -196,6 +198,7 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
     WriterStudioProject project,
     GlobalKey<WriterStudioPreviewState> key,
     WriterStudioInspection? inspection,
+    bool calibration,
   })?
   _preview;
 
@@ -213,6 +216,7 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
     _pen.dispose();
     _page.dispose();
     _widthFocus.dispose();
+    _penFocus.dispose();
     _pageFocus.dispose();
     super.dispose();
   }
@@ -244,12 +248,19 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
     );
   }
 
-  bool get _current =>
-      _preview != null &&
-      _w.supportsWriterStudio &&
-      _preview!.revision == _w.writerStudioRevision &&
-      _preview!.text == _w.text &&
-      _preview!.request == _request;
+  bool get _current {
+    final preview = _preview;
+    if (preview == null || !_w.supportsWriterStudio) return false;
+    if (preview.calibration) {
+      return preview.request.widthMm == _millimetres(_width, 10, 1000) &&
+          preview.request.penMm == _millimetres(_pen, .1, 2) &&
+          preview.request.mode == _mode &&
+          preview.request.compensation == _compensation;
+    }
+    return preview.revision == _w.writerStudioRevision &&
+        preview.text == _w.text &&
+        preview.request == _request;
+  }
 
   _Notice get _stale =>
       _Notice(_l.plotStale, icon: Icons.refresh, neutral: true);
@@ -270,8 +281,11 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
     // A page field may just have been inserted by changing All to One.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      final focus = page ? _pageFocus : _widthFocus;
-      final input = page ? _page : _width;
+      final (focus, input) = switch (correction) {
+        _Correction.page => (_pageFocus, _page),
+        _Correction.pen => (_penFocus, _pen),
+        _Correction.width => (_widthFocus, _width),
+      };
       focus.requestFocus();
       input.selection = TextSelection(
         baseOffset: 0,
@@ -374,10 +388,112 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
           project: project,
           key: GlobalKey<WriterStudioPreviewState>(),
           inspection: inspection,
+          calibration: false,
         );
       }
     } on FormatException {
       if (mounted) _error = _Notice(_l.plotInvalid, help: _l.plotInvalidHelp);
+    } catch (_) {
+      if (mounted) _error = _Notice(_l.plotFailed, help: _l.plotFailedHelp);
+    } finally {
+      if (mounted) setState(() => _generating = false);
+    }
+  }
+
+  Future<void> _loadCalibration() async {
+    if (_working || _saving || !_w.supportsWriterStudio) return;
+    final width = _millimetres(_width, 10, 1000);
+    if (width == null) {
+      setState(
+        () => _error = _Notice(
+          _l.plotCalibrationSizeError,
+          help: _l.plotSizeFix,
+          icon: Icons.straighten,
+          correction: _Correction.width,
+        ),
+      );
+      return;
+    }
+    final pen = _millimetres(_pen, .1, 2);
+    if (pen == null) {
+      setState(
+        () => _error = _Notice(
+          _l.plotPenRangeError,
+          icon: Icons.edit_outlined,
+          correction: _Correction.pen,
+        ),
+      );
+      return;
+    }
+    final previousPage = _preview?.project.pages.firstOrNull;
+    final aspect = previousPage != null && previousPage.widthMm > 0
+        ? previousPage.heightMm / previousPage.widthMm
+        : 297.0 / 210.0;
+    final height = (width * aspect * 10000).roundToDouble() / 10000;
+    if (width < 80 || height < 80 || height > 1000) {
+      setState(
+        () => _error = _Notice(
+          _l.plotCalibrationSizeError,
+          help: _l.plotSizeFix,
+          icon: Icons.straighten,
+          correction: _Correction.width,
+        ),
+      );
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    final revision = _w.writerStudioRevision;
+    final text = _w.text;
+    final request = (
+      widthMm: width,
+      penMm: pen,
+      page: 1,
+      mode: _mode,
+      compensation: _compensation,
+    );
+    setState(() {
+      _generating = true;
+      _settingsOpen = false;
+      _error = null;
+    });
+    try {
+      final bytes = WriterStudioProject.calibrationBytes(
+        widthMm: width,
+        heightMm: height,
+        penMm: pen,
+        mode: _mode,
+        compensation: _compensation,
+        page: 1,
+      );
+      final project = await WriterStudioProject.read(
+        bytes,
+        request,
+        maxPages: _maxPage,
+      );
+      if (!mounted) return;
+      if (revision != _w.writerStudioRevision || text != _w.text) {
+        _error = _stale;
+        return;
+      }
+      _preview = (
+        request: request,
+        revision: revision,
+        text: text,
+        bytes: bytes,
+        project: project,
+        key: GlobalKey<WriterStudioPreviewState>(),
+        inspection: null,
+        calibration: true,
+      );
+    } on ArgumentError {
+      if (mounted) {
+        _error = _Notice(
+          _l.plotCalibrationSizeError,
+          help: _l.plotSizeFix,
+          icon: Icons.straighten,
+          correction: _Correction.width,
+        );
+      }
     } catch (_) {
       if (mounted) _error = _Notice(_l.plotFailed, help: _l.plotFailedHelp);
     } finally {
@@ -544,6 +660,7 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
       focusNode: switch (key) {
         'page' => _pageFocus,
         'width' => _widthFocus,
+        'pen' => _penFocus,
         _ => null,
       },
       enabled: !_working && !_saving,
@@ -665,6 +782,29 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
             'full' => _l.plotFullHelp,
             _ => _l.plotOffHelp,
           }),
+          const SizedBox(height: 16),
+          heading(Icons.straighten_outlined, _l.plotCalibration),
+          SizedBox(
+            width: double.infinity,
+            child: _preview?.calibration == true && _current
+                ? OutlinedButton.icon(
+                    key: const ValueKey('plot-back-to-manuscript'),
+                    onPressed: !_working && !_saving && _w.generation.available
+                        ? () => unawaited(_generate())
+                        : null,
+                    icon: const Icon(Icons.article_outlined),
+                    label: Text(_l.plotBackToManuscript),
+                  )
+                : OutlinedButton.icon(
+                    key: const ValueKey('plot-load-calibration'),
+                    onPressed: !_working && !_saving && _w.supportsWriterStudio
+                        ? () => unawaited(_loadCalibration())
+                        : null,
+                    icon: const Icon(Icons.straighten_outlined),
+                    label: Text(_l.plotLoadCalibration),
+                  ),
+          ),
+          help(_l.plotCalibrationHelp),
         ],
       ),
     );
@@ -733,16 +873,16 @@ class _WriterStudioDialogState extends State<WriterStudioDialog> {
                   FilledButton.tonalIcon(
                     key: const ValueKey('plot-correct'),
                     onPressed: () => _correct(action, narrow),
-                    icon: Icon(
-                      action == _Correction.width
-                          ? Icons.straighten
-                          : Icons.description_outlined,
-                    ),
-                    label: Text(
-                      action == _Correction.width
-                          ? _l.plotChangeWidth
-                          : _l.plotChoosePage,
-                    ),
+                    icon: Icon(switch (action) {
+                      _Correction.width => Icons.straighten,
+                      _Correction.pen => Icons.edit_outlined,
+                      _Correction.page => Icons.description_outlined,
+                    }),
+                    label: Text(switch (action) {
+                      _Correction.width => _l.plotChangeWidth,
+                      _Correction.pen => _l.plotChangePen,
+                      _Correction.page => _l.plotChoosePage,
+                    }),
                   ),
                 ],
               ],

@@ -880,6 +880,84 @@ void main() {
     );
   }
 
+  for (final (size, scale) in [
+    (const Size(1270, 860), 1.0),
+    (const Size(320, 640), 1.4),
+  ]) {
+    testWidgets(
+      'loads 4-block calibration sheet, exports offline G-code/HP-GL, and returns to manuscript at $size / $scale',
+      (t) async {
+        final w = await _open(t, size: size, textScale: scale);
+        final narrow = size.width < 900 || scale * 16 > 22;
+        if (narrow) await _tap(t, 'plot-open-settings');
+        await t.ensureVisible(_key('plot-load-calibration'));
+        await _tap(t, 'plot-load-calibration');
+        await t.pumpAndSettle();
+        expect(_key('plot-canvas'), findsOneWidget);
+
+        await _tap(t, 'plot-more-formats');
+        await _tap(t, 'plot-save-hpgl');
+        expect(w.savedExtra.last.$1, 'hpgl');
+        expect(utf8.decode(w.savedExtra.last.$3), startsWith('IN;\nSP1;\n'));
+
+        await _tap(t, 'plot-more-formats');
+        await _tap(t, 'plot-save-gcode-z');
+        expect(w.savedExtra.last.$1, 'gcode');
+        expect(utf8.decode(w.savedExtra.last.$3), contains('G0 Z3'));
+
+        if (narrow) await _tap(t, 'plot-open-settings');
+        await t.ensureVisible(_key('plot-back-to-manuscript'));
+        await _tap(t, 'plot-back-to-manuscript');
+        await t.pumpAndSettle();
+        expect(_key('plot-canvas'), findsOneWidget);
+        expect(t.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.linux),
+    );
+  }
+
+  testWidgets(
+    'calibration validates pen width separately and preserves range selection',
+    (t) async {
+      final w = await _open(
+        t,
+        size: const Size(1270, 860),
+        configure: (w) => w.failure = 'writerstudio_size',
+      );
+      final l = AppLocalizations.of(t.element(_key('plot-width')))!;
+
+      await t.enterText(_key('plot-pen'), '0.05');
+      await t.pumpAndSettle();
+      await t.ensureVisible(_key('plot-load-calibration'));
+      await _tap(t, 'plot-load-calibration');
+      await t.pumpAndSettle();
+
+      expect(find.text(l.plotPenRangeError), findsOneWidget);
+      expect(find.text(l.plotCalibrationSizeError), findsNothing);
+      expect(find.text(l.plotChangePen), findsOneWidget);
+      await _tap(t, 'plot-correct');
+      await t.pumpAndSettle();
+      final penField = t.widget<TextField>(_key('plot-pen'));
+      expect(penField.focusNode?.hasFocus, isTrue);
+
+      // Switch to all pages first so we verify calibration does not mutate it.
+      w.failure = null;
+      await _tap(t, 'plot-range-true');
+      await t.enterText(_key('plot-pen'), '0.5');
+      await t.pumpAndSettle();
+      await t.ensureVisible(_key('plot-load-calibration'));
+      await _tap(t, 'plot-load-calibration');
+      await t.pumpAndSettle();
+      expect(_key('plot-canvas'), findsOneWidget);
+
+      // Range selection stays on "all pages" even after loading calibration.
+      final range = t.widget<SegmentedButton<bool>>(_key('plot-range'));
+      expect(range.selected, {true});
+      expect(t.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.linux),
+  );
+
   // Optional visual regression run against a real, generated .wsproj.
   final input = Platform.environment['PANACHE_WRITERSTUDIO_PROJECT'];
   final gallery = Platform.environment['PANACHE_WRITERSTUDIO_GALLERY'];

@@ -1800,7 +1800,7 @@ fn real_wenkai_zou_jian_li_jiu_follow_human_stroke_order() {
     }
 
     // Extra negative controls from audit: simple 2-3 stroke glyphs trace cleanly and
-    // left-right radicals (`明`/`好`/`打`/`河`) begin with their left component.
+    // left-right radicals (`明`/`好`/`打`/`河`/`林`) begin with their left component.
     for ch in ['刀', '万', '方', '七', '几', '丸', '叉', '又', '大'] {
         let (_h, st) = render_text_strokes(&ch.to_string(), 96.0, 140);
         assert!(
@@ -1808,14 +1808,58 @@ fn real_wenkai_zou_jian_li_jiu_follow_human_stroke_order() {
             "{ch} (96px): unexpected degenerate strokes: {st:?}"
         );
     }
-    // Pre-existing note: Rule 1 (Left-Right) does not call mark_canonical, so single-char
-    // `明` can keep `月` first when raw trace travel is shorter. Still guard that none
-    // of these left-right glyphs lose strokes or degenerate under the new sweep guard.
-    for ch in ['明', '好', '打', '河'] {
-        let (_h, st) = render_text_strokes(&ch.to_string(), 96.0, 140);
+    // Rule 1 now calls mark_canonical, so left-right glyphs keep their left component first
+    // even when raw trace travel would favor starting from the right side (e.g., `明` 96px).
+    for (ch, px, side) in [
+        ('明', 64.0, 96),
+        ('好', 64.0, 96),
+        ('打', 64.0, 96),
+        ('河', 64.0, 96),
+        ('林', 64.0, 96),
+        ('明', 96.0, 140),
+        ('好', 96.0, 140),
+        ('打', 96.0, 140),
+        ('河', 96.0, 140),
+        ('林', 96.0, 140),
+    ] {
+        let (h, st) = render_text_strokes(&ch.to_string(), px, side);
         assert!(
             st.len() >= 4 && st.iter().all(|s| s.len() >= 2),
-            "{ch} (96px): unexpected degenerate strokes: {st:?}"
+            "{ch} ({px}px): unexpected degenerate strokes: {st:?}"
         );
+        let (cl, _ct, cr, _cb) = glyph_bounds(&st, h);
+        let cw = cr - cl;
+        let split_x = cl + if ch == '河' { 0.34 } else { 0.48 } * cw;
+        let cxs: Vec<f64> = st
+            .iter()
+            .map(|s| s.iter().map(|p| p[0]).sum::<f64>() / s.len() as f64)
+            .collect();
+        assert!(
+            cxs[0] < split_x,
+            "{ch} ({px}px): expected first stroke in left radical (< {split_x:.2}); cxs={cxs:?}"
+        );
+        // On the tiny `side=96` single-glyph canvas, `好 (64px)` bridges `女` and `子` within
+        // the 0.21 mm conservative merge grid (unlike A5 64px manuscript scale); all other 9
+        // cases (including `河` 64px/96px) finish every left stroke before any right stroke.
+        if !(ch == '好' && px == 64.0) {
+            let max_left = cxs
+                .iter()
+                .enumerate()
+                .filter(|(_, cx)| **cx < split_x)
+                .map(|(i, _)| i)
+                .max()
+                .unwrap();
+            let min_right = cxs
+                .iter()
+                .enumerate()
+                .filter(|(_, cx)| **cx > split_x)
+                .map(|(i, _)| i)
+                .min()
+                .unwrap();
+            assert!(
+                *cxs.last().unwrap() > split_x && max_left < min_right,
+                "{ch} ({px}px): expected all left strokes (< {split_x:.2}) before right strokes; cxs={cxs:?}"
+            );
+        }
     }
 }

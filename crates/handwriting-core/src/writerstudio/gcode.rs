@@ -1,7 +1,8 @@
-//! Offline deterministic GRBL 1.1 / Grbl_Esp32 / Marlin G-code generator
+//! Offline deterministic GRBL 1.1 / grblHAL / Grbl_Esp32 / Marlin / Klipper G-code generator
 //! supporting Z-axis lift (with optional spring-pen pressure & entry/exit taper),
-//! SG90/MG90S servo PWM lift (`M3 S..` / `M5` / `M280 P.. S..`), dry-run framing,
-//! rigid 2-point skewed sheet alignment, bed bounds checks, and duration estimation.
+//! SG90/MG90S servo PWM lift (`M3 S..` / `M5` / `M280 P.. S..` / `SET_SERVO` / `M68 E.. Q..`),
+//! custom parking coordinates, dry-run framing, rigid 2-point skewed sheet alignment,
+//! bed bounds checks, and duration estimation.
 use super::{Project, Stroke, invalid, round_mm};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,9 @@ pub enum ServoDialect {
     GrblM3,
     LaserM3M5,
     MarlinM280,
+    KlipperSetServo,
+    #[serde(rename = "grblhal_m68", alias = "grblhal_m67", alias = "grbl_hal_m67")]
+    GrblHalM68,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -162,6 +166,10 @@ pub struct GcodeConfig {
     pub two_point_align: Option<TwoPointAlign>,
     #[serde(default)]
     pub bed_mm: Option<[f64; 2]>,
+    /// Optional XY parking coordinate in machine millimetres (`-1000..=2000`, default `None` -> `[0, 0]`)
+    /// used for end-of-job parking (including `Frame`) and `PauseOnColor` mid-job pen swaps.
+    #[serde(default)]
+    pub park_mm: Option<[f64; 2]>,
     /// Optional extra dwell in milliseconds (`0..=2000`) after pen-down on short
     /// strokes (`<= 0.45 mm`) so gel/fountain pens leave crisp punctuation dots.
     #[serde(default)]
@@ -187,6 +195,7 @@ impl Default for GcodeConfig {
             angle_deg: 0.0,
             two_point_align: None,
             bed_mm: None,
+            park_mm: None,
             dot_dwell_ms: 0,
             merge_gap_mm: 0.0,
         }
@@ -221,6 +230,20 @@ impl GcodeConfig {
                 || !(10.0..=2000.0).contains(&bh))
         {
             return Err(invalid("机床行程 bed_mm 须在 10 到 2000 mm 之间"));
+        }
+        if let Some([px, py]) = self.park_mm {
+            if !px.is_finite()
+                || !py.is_finite()
+                || !(-1000.0..=2000.0).contains(&px)
+                || !(-1000.0..=2000.0).contains(&py)
+            {
+                return Err(invalid("停靠坐标 park_mm 须在 -1000 到 2000 mm 之间"));
+            }
+            if let Some([bw, bh]) = self.bed_mm
+                && (px < -1e-4 || py < -1e-4 || px > bw + 1e-4 || py > bh + 1e-4)
+            {
+                return Err(invalid("停靠坐标 park_mm 超出机床行程 bed_mm"));
+            }
         }
         match self.lift {
             PenLift::ZAxis {
@@ -261,7 +284,8 @@ impl GcodeConfig {
                 servo_pin,
             } => {
                 let limit = match dialect {
-                    ServoDialect::MarlinM280 => 180,
+                    ServoDialect::MarlinM280 | ServoDialect::KlipperSetServo => 180,
+                    ServoDialect::GrblHalM68 => 100,
                     ServoDialect::GrblM3 | ServoDialect::LaserM3M5 => 1000,
                 };
                 if pen_up_pwm > limit || pen_down_pwm > limit || pen_up_pwm == pen_down_pwm {
@@ -269,11 +293,22 @@ impl GcodeConfig {
                         ServoDialect::MarlinM280 => {
                             "Marlin 舵机角度须在 0 到 180 之间且抬笔与落笔值不能相同"
                         }
+                        ServoDialect::KlipperSetServo => {
+                            "Klipper 舵机角度须在 0 到 180 之间且抬笔与落笔值不能相同"
+                        }
+                        ServoDialect::GrblHalM68 => {
+                            "grblHAL M68 模拟输出值 Q 须在 0 到 100 之间且抬笔与落笔值不能相同"
+                        }
                         _ => "舵机 PWM 须在 0 到 1000 之间且抬笔与落笔值不能相同",
                     }));
                 }
                 if dialect == ServoDialect::MarlinM280 && servo_pin > 15 {
                     return Err(invalid("Marlin 舵机引脚编号 servo_pin 须在 0 到 15 之间"));
+                }
+                if dialect == ServoDialect::GrblHalM68 && servo_pin > 15 {
+                    return Err(invalid(
+                        "grblHAL 模拟输出端口号 servo_pin 须在 0 到 15 之间",
+                    ));
                 }
                 if dwell_ms > 5000 {
                     return Err(invalid("舵机延时不能超过 5000 ms"));
@@ -566,6 +601,7 @@ fn framing_seconds(project: &Project, config: &GcodeConfig) -> f64 {
     let Some(corners) = framing_quad(project, config) else {
         return 0.0;
     };
+    let park = config.park_mm.unwrap_or([0.0, 0.0]);
     let travel_f = config.travel_feed_mm_min.unwrap_or(3000.0);
     let mut secs = seg_duration(
         corners[0][0].hypot(corners[0][1]),
@@ -581,7 +617,7 @@ fn framing_seconds(project: &Project, config: &GcodeConfig) -> f64 {
     }
     if config.mode == GcodeMode::Frame {
         secs += seg_duration(
-            corners[4][0].hypot(corners[4][1]),
+            (corners[4][0] - park[0]).hypot(corners[4][1] - park[1]),
             travel_f,
             config.accel_mm_s2,
         );
@@ -590,7 +626,7 @@ fn framing_seconds(project: &Project, config: &GcodeConfig) -> f64 {
 }
 
 // Match `Project::air_travel_mm()` and docs/writerstudio.md: excludes the initial
-// move from machine origin to the first point and the final return to origin.
+// move from machine origin to the first point and the final return to park.
 pub(super) fn effective_travel_mm(project: &Project, config: &GcodeConfig) -> [f64; 2] {
     if config.mode == GcodeMode::Frame {
         let Some(quad) = framing_quad(project, config) else {
@@ -602,6 +638,7 @@ pub(super) fn effective_travel_mm(project: &Project, config: &GcodeConfig) -> [f
             .sum();
         return [0.0, air];
     }
+    let park = config.park_mm.unwrap_or([0.0, 0.0]);
     let tf = Transform::from_config(project.width_mm, project.height_mm, config);
     let mut pen_down = 0.0_f64;
     let mut air = 0.0_f64;
@@ -635,7 +672,8 @@ pub(super) fn effective_travel_mm(project: &Project, config: &GcodeConfig) -> [f
             ) {
                 pen_down += (pts[0][0] - pe[0]).hypot(pts[0][1] - pe[1]);
             } else if config.multi_pen == MultiPenMode::PauseOnColor && pc != stroke.color {
-                air += pe[0].hypot(pe[1]) + pts[0][0].hypot(pts[0][1]);
+                air += (pe[0] - park[0]).hypot(pe[1] - park[1])
+                    + (pts[0][0] - park[0]).hypot(pts[0][1] - park[1]);
             } else {
                 air += (pts[0][0] - pe[0]).hypot(pts[0][1] - pe[1]);
             }
@@ -720,6 +758,7 @@ pub(super) fn estimate_duration_seconds(project: &Project, config: &GcodeConfig)
     if config.mode == GcodeMode::Frame {
         return framing_seconds(project, config);
     }
+    let park = config.park_mm.unwrap_or([0.0, 0.0]);
     let tf = Transform::from_config(project.width_mm, project.height_mm, config);
     let travel_f = config.travel_feed_mm_min.unwrap_or(3000.0);
     let lift_s = lift_cycle_seconds(config.lift);
@@ -761,8 +800,12 @@ pub(super) fn estimate_duration_seconds(project: &Project, config: &GcodeConfig)
         });
         if config.multi_pen == MultiPenMode::PauseOnColor {
             if active_color.is_some_and(|c| c != stroke.color) {
-                total_s += seg_duration(cursor[0].hypot(cursor[1]), travel_f, config.accel_mm_s2);
-                cursor = [0.0, 0.0];
+                total_s += seg_duration(
+                    (cursor[0] - park[0]).hypot(cursor[1] - park[1]),
+                    travel_f,
+                    config.accel_mm_s2,
+                );
+                cursor = park;
             }
             active_color = Some(stroke.color);
         }
@@ -789,7 +832,12 @@ pub(super) fn estimate_duration_seconds(project: &Project, config: &GcodeConfig)
         cursor = *pts.last().unwrap();
         prev_meta = Some((stroke.color, cursor, len, stroke.is_dot_dab));
     }
-    total_s + seg_duration(cursor[0].hypot(cursor[1]), travel_f, config.accel_mm_s2)
+    total_s
+        + seg_duration(
+            (cursor[0] - park[0]).hypot(cursor[1] - park[1]),
+            travel_f,
+            config.accel_mm_s2,
+        )
 }
 
 fn fmt_num(value: f64) -> String {
@@ -900,8 +948,8 @@ fn write_dwell(out: &mut impl Write, dwell_ms: u16, dialect: ServoDialect) -> io
         return Ok(());
     }
     match dialect {
-        ServoDialect::MarlinM280 => writeln!(out, "G4 P{dwell_ms}"),
-        ServoDialect::GrblM3 | ServoDialect::LaserM3M5 => {
+        ServoDialect::MarlinM280 | ServoDialect::KlipperSetServo => writeln!(out, "G4 P{dwell_ms}"),
+        ServoDialect::GrblM3 | ServoDialect::LaserM3M5 | ServoDialect::GrblHalM68 => {
             writeln!(out, "G4 P{}", fmt_num(f64::from(dwell_ms) / 1000.0))
         }
     }
@@ -921,6 +969,10 @@ fn write_pen_up(out: &mut impl Write, lift: PenLift) -> io::Result<()> {
                 ServoDialect::GrblM3 => writeln!(out, "M3 S{pen_up_pwm}")?,
                 ServoDialect::LaserM3M5 => writeln!(out, "M5")?,
                 ServoDialect::MarlinM280 => writeln!(out, "M280 P{servo_pin} S{pen_up_pwm}")?,
+                ServoDialect::KlipperSetServo => {
+                    writeln!(out, "SET_SERVO SERVO=pen ANGLE={pen_up_pwm}")?
+                }
+                ServoDialect::GrblHalM68 => writeln!(out, "M68 E{servo_pin} Q{pen_up_pwm}")?,
             }
             write_dwell(out, dwell_ms, dialect)
         }
@@ -955,6 +1007,10 @@ fn write_pen_down(
                     writeln!(out, "M3 S{pen_down_pwm}")?
                 }
                 ServoDialect::MarlinM280 => writeln!(out, "M280 P{servo_pin} S{pen_down_pwm}")?,
+                ServoDialect::KlipperSetServo => {
+                    writeln!(out, "SET_SERVO SERVO=pen ANGLE={pen_down_pwm}")?
+                }
+                ServoDialect::GrblHalM68 => writeln!(out, "M68 E{servo_pin} Q{pen_down_pwm}")?,
             }
             write_dwell(out, dwell_ms, dialect)
         }
@@ -1010,13 +1066,28 @@ pub(super) fn write_gcode(
         GcodeMode::Frame => "frame",
         GcodeMode::FrameThenPause => "frame_then_pause",
     };
-    let is_marlin = matches!(
+    let is_klipper = matches!(
         config.lift,
         PenLift::Servo {
-            dialect: ServoDialect::MarlinM280,
+            dialect: ServoDialect::KlipperSetServo,
             ..
         }
     );
+    let firmware_tag = match config.lift {
+        PenLift::Servo {
+            dialect: ServoDialect::MarlinM280,
+            ..
+        } => "Marlin",
+        PenLift::Servo {
+            dialect: ServoDialect::KlipperSetServo,
+            ..
+        } => "Klipper",
+        PenLift::Servo {
+            dialect: ServoDialect::GrblHalM68,
+            ..
+        } => "grblHAL",
+        _ => "GRBL",
+    };
     let lift_tag = match config.lift {
         PenLift::ZAxis { .. } => "z_axis",
         PenLift::Servo {
@@ -1031,16 +1102,22 @@ pub(super) fn write_gcode(
             dialect: ServoDialect::MarlinM280,
             ..
         } => "marlin_m280",
+        PenLift::Servo {
+            dialect: ServoDialect::KlipperSetServo,
+            ..
+        } => "klipper_set_servo",
+        PenLift::Servo {
+            dialect: ServoDialect::GrblHalM68,
+            ..
+        } => "grblhal_m68",
     };
+    let [park_x, park_y] = config.park_mm.unwrap_or([0.0, 0.0]);
+    let pause_cmd = if is_klipper { "PAUSE" } else { "M0" };
     let bounds = transformed_bounds(project, config).unwrap_or([0.0, 0.0, 0.0, 0.0]);
     let [pen_travel_mm, air_travel_mm] = effective_travel_mm(project, config);
     let est_secs = estimate_duration_seconds(project, config);
 
-    writeln!(
-        out,
-        "; Panache Offline {} G-code",
-        if is_marlin { "Marlin" } else { "GRBL" }
-    )?;
+    writeln!(out, "; Panache Offline {firmware_tag} G-code")?;
     writeln!(
         out,
         "; Sheet: {} x {} mm, pen={} mm, origin={origin_tag}",
@@ -1061,6 +1138,9 @@ pub(super) fn write_gcode(
         fmt_num(bounds[1]),
         fmt_num(bounds[3])
     )?;
+    if let Some([px, py]) = config.park_mm {
+        writeln!(out, "; Park: {}, {} mm", fmt_num(px), fmt_num(py))?;
+    }
     writeln!(
         out,
         "; Travel: pen_down={} mm, air={} mm",
@@ -1079,7 +1159,7 @@ pub(super) fn write_gcode(
             write_framing_rect(&mut out, quad, config.travel_feed_mm_min, &mut last_feed)?;
         }
         if config.mode == GcodeMode::Frame {
-            writeln!(out, "G0 X0 Y0")?;
+            writeln!(out, "G0 X{} Y{}", fmt_num(park_x), fmt_num(park_y))?;
             if matches!(
                 config.lift,
                 PenLift::Servo {
@@ -1089,10 +1169,14 @@ pub(super) fn write_gcode(
             ) {
                 writeln!(out, "M5")?;
             }
-            return writeln!(out, "M2");
+            if !is_klipper {
+                writeln!(out, "M2")?;
+            }
+            return Ok(());
         }
         writeln!(out, "; Verify paper alignment, then resume")?;
-        writeln!(out, "M0")?;
+        writeln!(out, "{pause_cmd}")?;
+        last_feed = None;
     }
 
     let tf = Transform::from_config(project.width_mm, project.height_mm, config);
@@ -1165,9 +1249,9 @@ pub(super) fn write_gcode(
             pen_changes += 1;
             let [r, g, b] = stroke.color;
             if active_color.is_some() {
-                writeln!(out, "G0 X0 Y0")?;
+                writeln!(out, "G0 X{} Y{}", fmt_num(park_x), fmt_num(park_y))?;
                 writeln!(out, "; Pen {pen_changes} -> #{r:02x}{g:02x}{b:02x}")?;
-                writeln!(out, "M0")?;
+                writeln!(out, "{pause_cmd}")?;
                 last_feed = None;
             } else {
                 writeln!(out, "; Pen 1: #{r:02x}{g:02x}{b:02x}")?;
@@ -1301,7 +1385,7 @@ pub(super) fn write_gcode(
         }
     }
 
-    writeln!(out, "G0 X0 Y0")?;
+    writeln!(out, "G0 X{} Y{}", fmt_num(park_x), fmt_num(park_y))?;
     if matches!(
         config.lift,
         PenLift::Servo {
@@ -1311,7 +1395,10 @@ pub(super) fn write_gcode(
     ) {
         writeln!(out, "M5")?;
     }
-    writeln!(out, "M2")
+    if !is_klipper {
+        writeln!(out, "M2")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1789,5 +1876,301 @@ mod tests {
             est_merged_no_dwell < est_unmerged_no_dwell - 0.2,
             "est_merged_no_dwell={est_merged_no_dwell}, est_unmerged_no_dwell={est_unmerged_no_dwell}"
         );
+    }
+
+    #[test]
+    fn klipper_grblhal_dialects_and_park_mm_preserve_default_invariance() {
+        let proj = Project {
+            width_mm: 100.0,
+            height_mm: 200.0,
+            strokes: vec![
+                mk(vec![[10.0, 20.0], [30.0, 20.0]], [0, 0, 0]),
+                // Short punctuation dot (0.20 mm) in second color to exercise dot_dwell_ms.
+                mk(vec![[10.0, 100.0], [10.2, 100.0]], [200, 35, 45]),
+            ],
+            blocks: Vec::new(),
+            page_meta: None,
+        };
+
+        // Default park_mm: None omits `; Park:` and agrees identically with Some([0.0, 0.0]).
+        let base_cfg = GcodeConfig {
+            multi_pen: MultiPenMode::PauseOnColor,
+            ..GcodeConfig::default()
+        };
+        let zero_park_cfg = GcodeConfig {
+            park_mm: Some([0.0, 0.0]),
+            ..base_cfg
+        };
+        let mut base_buf = Vec::new();
+        write_gcode(&proj, 0.35, &base_cfg, &mut base_buf).unwrap();
+        let base_txt = String::from_utf8(base_buf).unwrap();
+        assert!(!base_txt.contains("; Park:"));
+        assert!(base_txt.contains("; Panache Offline GRBL G-code\n"));
+        assert!(base_txt.contains("G0 X0 Y0\n"));
+        assert!(base_txt.contains("M0\n") && base_txt.contains("M2\n"));
+        assert_eq!(
+            effective_travel_mm(&proj, &base_cfg),
+            effective_travel_mm(&proj, &zero_park_cfg)
+        );
+        assert!(
+            (estimate_duration_seconds(&proj, &base_cfg)
+                - estimate_duration_seconds(&proj, &zero_park_cfg))
+            .abs()
+                < 1e-9
+        );
+
+        // Klipper SET_SERVO / PAUSE / G4 ms / rear-bed park_mm (0, 180) with FrameThenPause.
+        let klipper_cfg = GcodeConfig {
+            lift: PenLift::Servo {
+                pen_up_pwm: 30,
+                pen_down_pwm: 90,
+                dwell_ms: 120,
+                dialect: ServoDialect::KlipperSetServo,
+                servo_pin: 0,
+            },
+            mode: GcodeMode::FrameThenPause,
+            multi_pen: MultiPenMode::PauseOnColor,
+            dot_dwell_ms: 80,
+            park_mm: Some([0.0, 180.0]),
+            ..GcodeConfig::default()
+        };
+        klipper_cfg.validate().unwrap();
+        let mut klipper_buf = Vec::new();
+        write_gcode(&proj, 0.35, &klipper_cfg, &mut klipper_buf).unwrap();
+        let klipper_txt = String::from_utf8(klipper_buf).unwrap();
+        assert!(klipper_txt.contains("; Panache Offline Klipper G-code\n"));
+        assert!(klipper_txt.contains("; Lift: klipper_set_servo"));
+        assert!(klipper_txt.contains("; Park: 0, 180 mm\n"));
+        assert!(klipper_txt.contains("SET_SERVO SERVO=pen ANGLE=30\n"));
+        assert!(klipper_txt.contains("SET_SERVO SERVO=pen ANGLE=90\n"));
+        assert!(klipper_txt.contains("G4 P120\n"));
+        assert!(klipper_txt.contains("G4 P80\n"));
+        assert_eq!(klipper_txt.matches("PAUSE\n").count(), 2); // FrameThenPause + pen swap
+        assert_eq!(klipper_txt.matches("G0 X0 Y180\n").count(), 2); // swap + final park
+        assert!(
+            !klipper_txt.contains("\nM0\n")
+                && !klipper_txt.contains("\nM5\n")
+                && !klipper_txt.contains("\nM2\n")
+        );
+        assert!(
+            klipper_txt.is_ascii()
+                && !klipper_txt.contains("-0")
+                && klipper_txt.lines().all(|l| l.len() < 72)
+        );
+        assert!(
+            GcodeConfig {
+                lift: PenLift::Servo {
+                    pen_up_pwm: 181,
+                    pen_down_pwm: 90,
+                    dwell_ms: 100,
+                    dialect: ServoDialect::KlipperSetServo,
+                    servo_pin: 0,
+                },
+                ..GcodeConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // grblHAL M68 E<port> Q<0..=100> with G4 in seconds, M0/M2, no M5.
+        let hal_cfg = GcodeConfig {
+            lift: PenLift::Servo {
+                pen_up_pwm: 20,
+                pen_down_pwm: 85,
+                dwell_ms: 100,
+                dialect: ServoDialect::GrblHalM68,
+                servo_pin: 1,
+            },
+            multi_pen: MultiPenMode::PauseOnColor,
+            ..GcodeConfig::default()
+        };
+        hal_cfg.validate().unwrap();
+        let mut hal_buf = Vec::new();
+        write_gcode(&proj, 0.35, &hal_cfg, &mut hal_buf).unwrap();
+        let hal_txt = String::from_utf8(hal_buf).unwrap();
+        assert!(hal_txt.contains("; Panache Offline grblHAL G-code\n"));
+        assert!(hal_txt.contains("; Lift: grblhal_m68"));
+        assert!(hal_txt.contains("M68 E1 Q20\n"));
+        assert!(hal_txt.contains("M68 E1 Q85\n"));
+        assert!(hal_txt.contains("G4 P0.1\n"));
+        assert!(
+            hal_txt.contains("M0\n") && hal_txt.contains("M2\n") && !hal_txt.contains("\nM5\n")
+        );
+        assert!(
+            GcodeConfig {
+                lift: PenLift::Servo {
+                    pen_up_pwm: 101,
+                    pen_down_pwm: 20,
+                    dwell_ms: 100,
+                    dialect: ServoDialect::GrblHalM68,
+                    servo_pin: 0,
+                },
+                ..GcodeConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GcodeConfig {
+                lift: PenLift::Servo {
+                    pen_up_pwm: 20,
+                    pen_down_pwm: 80,
+                    dwell_ms: 100,
+                    dialect: ServoDialect::GrblHalM68,
+                    servo_pin: 16,
+                },
+                ..GcodeConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Custom park_mm updates swap travel, Frame-mode end park, and duration accurately.
+        let parked_swap = GcodeConfig {
+            multi_pen: MultiPenMode::PauseOnColor,
+            park_mm: Some([0.0, 180.0]),
+            ..GcodeConfig::default()
+        };
+        let [_, swap_air_parked] = effective_travel_mm(&proj, &parked_swap);
+        let expected_air =
+            (30.0_f64 - 0.0).hypot(20.0 - 180.0) + (10.0_f64 - 0.0).hypot(100.0 - 180.0);
+        assert!(
+            (swap_air_parked - expected_air).abs() < 1e-6,
+            "swap_air_parked={swap_air_parked}, expected={expected_air}"
+        );
+        assert!(
+            estimate_duration_seconds(&proj, &parked_swap)
+                > estimate_duration_seconds(&proj, &base_cfg)
+        );
+        let frame_park_cfg = GcodeConfig {
+            mode: GcodeMode::Frame,
+            park_mm: Some([0.0, 180.0]),
+            ..GcodeConfig::default()
+        };
+        let mut frame_buf = Vec::new();
+        write_gcode(&proj, 0.35, &frame_park_cfg, &mut frame_buf).unwrap();
+        let frame_txt = String::from_utf8(frame_buf).unwrap();
+        assert!(frame_txt.contains("G0 X0 Y180\n"));
+        assert!(
+            estimate_duration_seconds(&proj, &frame_park_cfg)
+                > estimate_duration_seconds(
+                    &proj,
+                    &GcodeConfig {
+                        mode: GcodeMode::Frame,
+                        ..GcodeConfig::default()
+                    }
+                )
+        );
+
+        // park_mm bounds validation.
+        for bad in [
+            GcodeConfig {
+                park_mm: Some([f64::NAN, 0.0]),
+                ..GcodeConfig::default()
+            },
+            GcodeConfig {
+                park_mm: Some([2001.0, 0.0]),
+                ..GcodeConfig::default()
+            },
+            GcodeConfig {
+                park_mm: Some([210.0, 0.0]),
+                bed_mm: Some([200.0, 200.0]),
+                ..GcodeConfig::default()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "expected error for {bad:?}");
+        }
+
+        // Serde alias "grblhal_m67" deserializes cleanly to GrblHalM68 and serializes as "grblhal_m68".
+        let legacy_dialect: ServoDialect = serde_json::from_str(r#""grblhal_m67""#).unwrap();
+        assert_eq!(legacy_dialect, ServoDialect::GrblHalM68);
+        assert_eq!(
+            serde_json::to_string(&legacy_dialect).unwrap(),
+            r#""grblhal_m68""#
+        );
+
+        // 0-stroke empty project with custom park_mm emits G0 X0 Y180 and positive duration.
+        let empty = Project {
+            width_mm: 100.0,
+            height_mm: 200.0,
+            strokes: Vec::new(),
+            blocks: Vec::new(),
+            page_meta: None,
+        };
+        let empty_park = GcodeConfig {
+            park_mm: Some([0.0, 180.0]),
+            ..GcodeConfig::default()
+        };
+        let mut empty_buf = Vec::new();
+        write_gcode(&empty, 0.35, &empty_park, &mut empty_buf).unwrap();
+        let empty_txt = String::from_utf8(empty_buf).unwrap();
+        assert!(empty_txt.contains("G0 X0 Y180\n"));
+        assert!(estimate_duration_seconds(&empty, &empty_park) > 0.0);
+
+        // Signed negative zero / tiny negative rounds cleanly to 0 without "-0".
+        let neg_zero_cfg = GcodeConfig {
+            park_mm: Some([-0.0, -0.0001]),
+            ..GcodeConfig::default()
+        };
+        let mut nz_buf = Vec::new();
+        write_gcode(&proj, 0.35, &neg_zero_cfg, &mut nz_buf).unwrap();
+        let nz_txt = String::from_utf8(nz_buf).unwrap();
+        assert!(nz_txt.contains("; Park: 0, 0 mm\n") && nz_txt.contains("G0 X0 Y0\n"));
+        assert!(!nz_txt.contains("-0"));
+
+        // SinglePen with custom park_mm keeps effective_travel_mm identical while updating duration.
+        let sp_none = GcodeConfig::default();
+        let sp_park = GcodeConfig {
+            park_mm: Some([0.0, 180.0]),
+            ..sp_none
+        };
+        assert_eq!(
+            effective_travel_mm(&proj, &sp_none),
+            effective_travel_mm(&proj, &sp_park)
+        );
+        // Last stroke ends at [10.2, 100.0], which is closer to [0.0, 180.0] (80.65 mm)
+        // than [0.0, 0.0] (100.52 mm), and farther from [200.0, 200.0] (214.43 mm).
+        let sp_far = GcodeConfig {
+            park_mm: Some([200.0, 200.0]),
+            ..sp_none
+        };
+        assert!(
+            estimate_duration_seconds(&proj, &sp_park) < estimate_duration_seconds(&proj, &sp_none)
+        );
+        assert!(
+            estimate_duration_seconds(&proj, &sp_far) > estimate_duration_seconds(&proj, &sp_none)
+        );
+
+        // KlipperSetServo in Frame mode emits park_mm without M2 or M5.
+        let klipper_frame = GcodeConfig {
+            lift: PenLift::Servo {
+                pen_up_pwm: 30,
+                pen_down_pwm: 90,
+                dwell_ms: 120,
+                dialect: ServoDialect::KlipperSetServo,
+                servo_pin: 0,
+            },
+            mode: GcodeMode::Frame,
+            park_mm: Some([0.0, 180.0]),
+            ..GcodeConfig::default()
+        };
+        let mut kf_buf = Vec::new();
+        write_gcode(&proj, 0.35, &klipper_frame, &mut kf_buf).unwrap();
+        let kf_txt = String::from_utf8(kf_buf).unwrap();
+        assert!(kf_txt.contains("G0 X0 Y180\n"));
+        assert!(!kf_txt.contains("\nM2\n") && !kf_txt.contains("\nM5\n"));
+
+        // FrameThenPause with travel_feed_mm_min re-emits F after pause.
+        let tf_cfg = GcodeConfig {
+            mode: GcodeMode::FrameThenPause,
+            travel_feed_mm_min: Some(2400.0),
+            park_mm: Some([0.0, 180.0]),
+            ..GcodeConfig::default()
+        };
+        let mut tf_buf = Vec::new();
+        write_gcode(&proj, 0.35, &tf_cfg, &mut tf_buf).unwrap();
+        let tf_txt = String::from_utf8(tf_buf).unwrap();
+        let after_pause = tf_txt.split("M0\n").nth(1).unwrap();
+        assert!(after_pause.contains("G1 X10 Y20 F2400\n"), "{after_pause}");
     }
 }

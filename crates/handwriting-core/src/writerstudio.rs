@@ -246,6 +246,34 @@ impl Project {
         ])
     }
 
+    /// Ruled sheet guide `(first_line_y_mm, line_spacing_mm, line_count)` in top-left mm coordinates.
+    pub fn ruling_guide_top_left_mm(&self) -> Option<(f64, f64, usize)> {
+        let g = &self.page_meta.as_ref()?.guide;
+        if g.style != "lines"
+            || !self.width_mm.is_finite()
+            || !self.height_mm.is_finite()
+            || !g.line_spacing.is_finite()
+            || g.line_spacing <= 0.0
+            || !g.top_margin.is_finite()
+            || !g.bottom_margin.is_finite()
+            || !g.left_margin.is_finite()
+            || !g.right_margin.is_finite()
+            || self.width_mm - g.right_margin <= g.left_margin
+        {
+            return None;
+        }
+        let max_y = self.height_mm - g.bottom_margin + 1e-6;
+        let mut count = 0usize;
+        for k in 0u32..2000 {
+            let y = g.top_margin + f64::from(k) * g.line_spacing;
+            if y > max_y {
+                break;
+            }
+            count += 1;
+        }
+        (count > 0).then_some((round_mm(g.top_margin), round_mm(g.line_spacing), count))
+    }
+
     /// Compute effective `[pen_down_mm, air_travel_mm]` matching G-code emission
     /// (zero pen-down for framing, merged travel for `merge_gap_mm`, etc.).
     pub fn effective_travel_mm(&self, config: &GcodeConfig) -> [f64; 2] {

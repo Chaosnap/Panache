@@ -64,6 +64,8 @@ struct Stroke {
     pressure: Vec<u8>,
     #[serde(skip)]
     color: [u8; 3],
+    #[serde(skip)]
+    is_dot_dab: bool,
     pts: Vec<[f64; 2]>,
     closed: bool,
 }
@@ -125,6 +127,70 @@ impl Project {
             .enumerate()
             .map(|(i, ([r, g, b], count))| (i + 1, format!("#{r:02x}{g:02x}{b:02x}"), count))
             .collect()
+    }
+
+    /// Expand pinpoint open dot strokes into a subtle tilted 405-degree micro-orbit
+    /// starting at 11 o'clock so gel/rollerball pens roll ink reliably in every format.
+    pub(super) fn expand_dot_dabs(&mut self, pen_mm: f64, scale_mm: f64) -> Result<()> {
+        let max_len = (0.45 * pen_mm).max(1.45 * scale_mm).clamp(0.06, 0.32);
+        let rx = (0.20 * pen_mm).clamp(0.035, 0.16);
+        let ry = (0.16 * pen_mm).clamp(0.03, 0.13);
+        let tilt = 28.0_f64.to_radians();
+        let (cos_t, sin_t) = (tilt.cos(), tilt.sin());
+        let start_ang = 120.0_f64.to_radians();
+        let sweep = 405.0_f64.to_radians();
+        const STEPS: usize = 6;
+
+        let ext_x = (rx * cos_t).hypot(ry * sin_t);
+        let ext_y = (rx * sin_t).hypot(ry * cos_t);
+        let x_lo = (ext_x + 0.001).min(self.width_mm * 0.5);
+        let x_hi = (self.width_mm - ext_x - 0.001).max(x_lo);
+        let y_lo = (ext_y + 0.001).min(self.height_mm * 0.5);
+        let y_hi = (self.height_mm - ext_y - 0.001).max(y_lo);
+        let mut total_points = 0usize;
+
+        for stroke in &mut self.strokes {
+            if !stroke.closed && stroke.kind != Kind::Extra && !stroke.pts.is_empty() {
+                let len: f64 = stroke
+                    .pts
+                    .windows(2)
+                    .map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]))
+                    .sum();
+                let (mut min_x, mut max_x) = (stroke.pts[0][0], stroke.pts[0][0]);
+                let (mut min_y, mut max_y) = (stroke.pts[0][1], stroke.pts[0][1]);
+                for &[x, y] in &stroke.pts[1..] {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                let diag = (max_x - min_x).hypot(max_y - min_y);
+                if len.is_finite() && len <= max_len && diag <= max_len {
+                    let cx = ((min_x + max_x) * 0.5).clamp(x_lo, x_hi);
+                    let cy = ((min_y + max_y) * 0.5).clamp(y_lo, y_hi);
+                    let mut pts = Vec::with_capacity(STEPS + 1);
+                    let bound_x = (self.width_mm - 0.001).max(0.001);
+                    let bound_y = (self.height_mm - 0.001).max(0.001);
+                    for k in 0..=STEPS {
+                        let theta = start_ang + sweep * (k as f64 / STEPS as f64);
+                        let lx = rx * theta.cos();
+                        let ly = ry * theta.sin();
+                        let px = (cx + lx * cos_t - ly * sin_t).clamp(0.001, bound_x);
+                        let py = (cy + lx * sin_t + ly * cos_t).clamp(0.001, bound_y);
+                        pts.push([round_mm(px), round_mm(py)]);
+                    }
+                    pts.dedup();
+                    stroke.pts = pts;
+                    stroke.pressure = vec![228; stroke.pts.len()];
+                    stroke.is_dot_dab = true;
+                }
+            }
+            total_points = total_points.saturating_add(stroke.pts.len());
+            if total_points > MAX_POINTS {
+                return Err(over_limit("单页笔路过多，请减小文稿或关闭滚珠润墨点画"));
+            }
+        }
+        Ok(())
     }
 
     pub fn travel_mm(&self) -> f64 {
@@ -383,6 +449,7 @@ fn trace_page(
             closed: false,
             kind: Kind::Native,
             pressure: Vec::new(),
+            is_dot_dab: false,
             color,
         });
     }
@@ -687,6 +754,7 @@ impl Grid {
                 closed: false,
                 kind: Kind::Centerline,
                 pressure: Vec::new(),
+                is_dot_dab: false,
                 color,
             });
             Ok(())
@@ -1701,6 +1769,7 @@ impl Project {
                     closed: false,
                     kind: Kind::Centerline,
                     pressure: Vec::new(),
+                    is_dot_dab: false,
                     color,
                 });
                 mid.push(Stroke {
@@ -1708,6 +1777,7 @@ impl Project {
                     closed: false,
                     kind: Kind::Centerline,
                     pressure: Vec::new(),
+                    is_dot_dab: false,
                     color,
                 });
             };
@@ -1881,6 +1951,7 @@ impl Project {
                         closed: false,
                         kind: Kind::Centerline,
                         pressure: Vec::new(),
+                        is_dot_dab: false,
                         color: s.color,
                     });
                     out.push(Stroke {
@@ -1888,6 +1959,7 @@ impl Project {
                         closed: false,
                         kind: Kind::Centerline,
                         pressure: Vec::new(),
+                        is_dot_dab: false,
                         color: s.color,
                     });
                     total_points += 1;
@@ -1935,6 +2007,7 @@ impl Project {
                         closed: false,
                         kind: Kind::Centerline,
                         pressure: Vec::new(),
+                        is_dot_dab: false,
                         color: s.color,
                     });
                     out.push(Stroke {
@@ -1942,6 +2015,7 @@ impl Project {
                         closed: false,
                         kind: Kind::Centerline,
                         pressure: Vec::new(),
+                        is_dot_dab: false,
                         color: s.color,
                     });
                     total_points += 1;

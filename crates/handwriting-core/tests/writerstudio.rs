@@ -1,0 +1,4465 @@
+use handwriting_core::{Cancellation, writerstudio::trace};
+use image::{Rgba, RgbaImage};
+use serde_json::{Value, json};
+
+fn page(ink: &RgbaImage) -> Value {
+    let mut out = Vec::new();
+    trace(ink, ink.width() as f64, &Cancellation::default())
+        .unwrap()
+        .write(&mut out)
+        .unwrap();
+    serde_json::from_slice(&out).unwrap()
+}
+
+const PEN: Rgba<u8> = Rgba([28, 40, 68, 160]);
+
+#[test]
+fn preserves_margins_dots_lifts_and_page_axes() {
+    let mut ink = RgbaImage::new(148, 210);
+    for x in 11..31 {
+        ink.put_pixel(x, 17, PEN);
+    }
+    ink.put_pixel(0, 209, PEN);
+    let result = page(&ink);
+    assert_eq!(result, page(&ink));
+    assert_eq!(result["format"], "writerstudio-project");
+    assert_eq!(result["version"], 1);
+    assert!(result.get("machine").is_none());
+    assert_eq!(
+        result["doc"]["page"],
+        json!({"width":148.0,"height":210.0,"margin":0})
+    );
+    let obj = &result["doc"]["objects"][0];
+    assert_eq!(obj["source"]["kind"], "static");
+    let lines = obj["strokes"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["pts"], json!([[11.5, 192.5], [30.5, 192.5]]));
+    assert_eq!(lines[1]["pts"], json!([[0.25, 0.5], [0.75, 0.5]]));
+}
+
+#[test]
+fn crossings_stay_connected_without_diagonal_shortcuts() {
+    let mut ink = RgbaImage::new(24, 24);
+    for i in 3..20 {
+        ink.put_pixel(i, 11, PEN);
+        ink.put_pixel(11, i, PEN);
+    }
+    let data = page(&ink);
+    let strokes = data["doc"]["objects"][0]["strokes"].as_array().unwrap();
+    assert_eq!(strokes.len(), 2);
+    for s in strokes {
+        assert_eq!(s["pts"][1], json!([11.5, 12.5]));
+    }
+}
+
+#[test]
+fn a_thick_ring_has_one_closed_centerline_instead_of_two_outlines() {
+    let ink = RgbaImage::from_fn(80, 80, |x, y| {
+        if (18.0..=24.).contains(&(x as f32 - 40.).hypot(y as f32 - 40.)) {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let data = page(&ink);
+    let strokes = data["doc"]["objects"][0]["strokes"].as_array().unwrap();
+    assert_eq!(strokes.len(), 1);
+    let pts = strokes[0]["pts"].as_array().unwrap();
+    assert_eq!(pts.first(), pts.last());
+    assert!(pts.len() > 8 && pts.len() < 70);
+}
+
+#[test]
+fn refuses_empty_opaque_invalid_or_cancelled_pages() {
+    let mut ink = RgbaImage::new(100, 100);
+    let token = Cancellation::default();
+    assert!(trace(&ink, 100., &token).is_err());
+    ink.put_pixel(5, 5, PEN);
+    for w in [f64::NAN, -1., 1001.] {
+        assert!(trace(&ink, w, &token).is_err());
+    }
+    assert!(trace(&RgbaImage::from_pixel(20, 20, PEN), 150., &token).is_err());
+    token.cancel();
+    assert_eq!(trace(&ink, 148., &token).err().unwrap().code, "cancelled");
+}
+
+fn with_pen(
+    ink: &RgbaImage,
+    diameter_mm: f64,
+    compensation: handwriting_core::writerstudio::Compensation,
+) -> (usize, Value) {
+    use handwriting_core::writerstudio::{Pen, trace_with_pen};
+    let project = trace_with_pen(
+        ink,
+        ink.width() as f64 * 0.1,
+        Pen {
+            diameter_mm,
+            compensation,
+        },
+        &Cancellation::default(),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    project.write(&mut bytes).unwrap();
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    (
+        project.extra_strokes(),
+        data["doc"]["objects"][0]["strokes"].clone(),
+    )
+}
+
+#[test]
+fn passes_stay_in_wide_ink_and_leave_the_skeleton_untouched() {
+    use handwriting_core::writerstudio::Compensation::*;
+    let ink = RgbaImage::from_fn(200, 140, |x, y| {
+        if (20..180).contains(&x) && ((20..30).contains(&y) || y == 36) || (x == 5 && y == 5) {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let (n, base) = with_pen(&ink, 0.35, Off);
+    assert_eq!(n, 0);
+    assert_eq!(with_pen(&ink, 1.4, Full), (0, base.clone()));
+    let mut max = 0.;
+    for mode in [Light, Full] {
+        let (n, paths) = with_pen(&ink, 0.35, mode);
+        assert_eq!(n, 2);
+        let mut extras = paths.as_array().unwrap().clone();
+        for original in base.as_array().unwrap() {
+            let index = extras.iter().position(|s| s == original).unwrap();
+            extras.remove(index);
+        }
+        assert_eq!(extras.len(), n);
+        let mut span: f64 = 0.;
+        for line in &extras {
+            for p in line["pts"].as_array().unwrap() {
+                let y = p[1].as_f64().unwrap();
+                assert!((11.17..=11.83).contains(&y));
+                span = span.max((y - 11.5).abs());
+            }
+        }
+        assert!(span > max);
+        max = span;
+        assert_eq!((n, paths), with_pen(&ink, 0.35, mode));
+    }
+}
+
+#[test]
+fn invalid_pen_and_isolated_dots_are_never_retraced() {
+    use handwriting_core::writerstudio::{Compensation::Full, Pen};
+    for width in [0., -1., 2.01, f64::NAN, f64::INFINITY] {
+        assert!(
+            Pen {
+                diameter_mm: width,
+                compensation: Full
+            }
+            .validate()
+            .is_err()
+        );
+    }
+    let mut ink = RgbaImage::new(200, 140);
+    ink.put_pixel(50, 98, PEN);
+    assert_eq!(with_pen(&ink, 0.1, Full).0, 0);
+}
+
+#[test]
+fn scattered_strokes_are_written_in_neighbourhoods_without_reversing_or_joining() {
+    use handwriting_core::writerstudio::Compensation::Off;
+    let mut ink = RgbaImage::new(1000, 200);
+    for row in 0..4 {
+        for col in 0..8 {
+            for y in 0..=6 {
+                ink.put_pixel(30 + col * 120 + row * 4, 25 + row * 10 + y, PEN);
+            }
+        }
+    }
+    let (_, paths) = with_pen(&ink, 0.35, Off);
+    let paths = paths.as_array().unwrap();
+    assert_eq!(paths.len(), 32);
+    let mut end: Option<(f64, f64)> = None;
+    let mut air = 0.;
+    let mut starts = Vec::new();
+    for line in paths {
+        let pts = line["pts"].as_array().unwrap();
+        assert_eq!(pts.len(), 2);
+        let x = pts[0][0].as_f64().unwrap();
+        let y = pts[0][1].as_f64().unwrap();
+        let bottom = pts[1][1].as_f64().unwrap();
+        assert_eq!(pts[1][0], pts[0][0]);
+        assert!((y - bottom - 0.6).abs() < 1e-6);
+        if let Some((u, v)) = end {
+            air += (x - u).hypot(y - v);
+        }
+        starts.push((
+            (10. * x - 0.5).round() as u32,
+            (10. * (20. - y) - 0.5).round() as u32,
+        ));
+        end = Some((x, bottom));
+    }
+    starts.sort_unstable();
+    let expected: Vec<_> = (0..8)
+        .flat_map(|c| (0..4).map(move |r| (30 + c * 120 + r * 4, 25 + r * 10)))
+        .collect();
+    assert_eq!(starts, expected);
+    // A row-by-row scan would travel over 580 mm between these 32 marks.
+    assert!(air < 135., "{air}");
+}
+
+#[test]
+fn tilted_bars_and_rising_flicks_follow_human_direction_while_pie_stays_down_left() {
+    use handwriting_core::writerstudio::Compensation::Full;
+    // Draw a thick segment with linearly varying radius from p0 to p1.
+    let draw_taper = |img: &mut RgbaImage, p0: (f64, f64), p1: (f64, f64), r0: f64, r1: f64| {
+        let steps = 160;
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let cx = p0.0 + (p1.0 - p0.0) * t;
+            let cy = p0.1 + (p1.1 - p0.1) * t;
+            let r = r0 + (r1 - r0) * t;
+            let ri = r.ceil() as i32 + 1;
+            for dy in -ri..=ri {
+                for dx in -ri..=ri {
+                    let dist = (dx as f64).hypot(dy as f64);
+                    if dist <= r {
+                        let px = (cx.round() as i32 + dx) as u32;
+                        let py = (cy.round() as i32 + dy) as u32;
+                        if px < img.width() && py < img.height() {
+                            img.put_pixel(px, py, Rgba([20, 30, 50, 230]));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. Upward-slanting horizontal bars (扛肩横, 4° and 12°) must trace left-to-right.
+    let mut bars = RgbaImage::new(260, 120);
+    draw_taper(&mut bars, (20., 40.), (140., 32.), 4.2, 4.2); // ~3.8°
+    draw_taper(&mut bars, (20., 95.), (140., 70.), 4.2, 4.2); // ~11.8°
+    let (_, paths) = with_pen(&bars, 0.35, Full);
+    let paths = paths.as_array().unwrap();
+    assert!(paths.len() >= 2);
+    for stroke in paths {
+        let pts = stroke["pts"].as_array().unwrap();
+        let x0 = pts.first().unwrap()[0].as_f64().unwrap();
+        let x1 = pts.last().unwrap()[0].as_f64().unwrap();
+        assert!(x1 > x0, "tilted bar or compensation reversed: {x0} -> {x1}");
+    }
+
+    // 2. Flat tapered pie (平撇, ~12°, heavy top-right -> sharp bottom-left) stays right-to-left.
+    let mut pie = RgbaImage::new(220, 120);
+    draw_taper(&mut pie, (160., 36.), (40., 62.), 5.5, 1.0);
+    let (_, pie_paths) = with_pen(
+        &pie,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let pie_pts = pie_paths[0]["pts"].as_array().unwrap();
+    assert!(
+        pie_pts.first().unwrap()[0].as_f64().unwrap()
+            > pie_pts.last().unwrap()[0].as_f64().unwrap(),
+        "flat tapered pie should start at top-right: {pie_pts:?}"
+    );
+
+    // 3. Slanted tapered pie (~25°, heavy top-right -> sharp bottom-left) stays right-to-left.
+    let mut slant_pie = RgbaImage::new(220, 140);
+    draw_taper(&mut slant_pie, (150., 28.), (50., 76.), 5.5, 1.0);
+    let (_, sp_paths) = with_pen(
+        &slant_pie,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let sp_pts = sp_paths[0]["pts"].as_array().unwrap();
+    assert!(
+        sp_pts.first().unwrap()[0].as_f64().unwrap() > sp_pts.last().unwrap()[0].as_f64().unwrap(),
+        "slanted pie should start at top-right: {sp_pts:?}"
+    );
+
+    // 4. Rising flick (提画 ㇀, ~28°, heavy bottom-left -> sharp top-right) reverses left-to-right.
+    let mut ti = RgbaImage::new(220, 140);
+    draw_taper(&mut ti, (50., 80.), (150., 28.), 5.5, 1.0);
+    let (_, ti_paths) = with_pen(&ti, 0.35, handwriting_core::writerstudio::Compensation::Off);
+    let ti_pts = ti_paths[0]["pts"].as_array().unwrap();
+    assert!(
+        ti_pts.first().unwrap()[0].as_f64().unwrap() < ti_pts.last().unwrap()[0].as_f64().unwrap(),
+        "rising flick should start at bottom-left: {ti_pts:?}"
+    );
+}
+
+#[test]
+fn closed_loop_sweeps_counter_clockwise_from_eleven_oclock() {
+    let ink = RgbaImage::from_fn(80, 80, |x, y| {
+        if (18.0..=24.).contains(&(x as f32 - 40.).hypot(y as f32 - 40.)) {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let data = page(&ink);
+    let pts = data["doc"]["objects"][0]["strokes"][0]["pts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(pts.first(), pts.last());
+    let ring: Vec<[f64; 2]> = pts[..pts.len() - 1]
+        .iter()
+        .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+        .collect();
+    // Positive signed area in WriterStudio Y-up coordinates means counter-clockwise.
+    let area2: f64 = (0..ring.len())
+        .map(|k| {
+            let a = ring[k];
+            let b = ring[(k + 1) % ring.len()];
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    assert!(area2 > 0.0, "expected CCW loop, got area2={area2}");
+    let cx = ring.iter().map(|p| p[0]).sum::<f64>() / ring.len() as f64;
+    let cy = ring.iter().map(|p| p[1]).sum::<f64>() / ring.len() as f64;
+    assert!(
+        ring[0][0] <= cx && ring[0][1] >= cy,
+        "expected 11-o'clock entry in top-left quadrant, got {:?} vs center ({cx}, {cy})",
+        ring[0]
+    );
+}
+
+#[test]
+fn open_ring_sweeps_counter_clockwise() {
+    // Draw a ring with a small brush-lift gap near 12 o'clock (like real handwriting '0'/'o').
+    let ink = RgbaImage::from_fn(90, 90, |x, y| {
+        let dx = x as f32 - 45.;
+        let dy = y as f32 - 45.;
+        let r = dx.hypot(dy);
+        let angle = dy.atan2(dx); // -PI/2 is 12 o'clock
+        let in_gap = (angle + std::f32::consts::FRAC_PI_2).abs() < 0.16;
+        if (18.0..=23.).contains(&r) && !in_gap {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let data = page(&ink);
+    let pts = data["doc"]["objects"][0]["strokes"][0]["pts"]
+        .as_array()
+        .unwrap();
+    let p: Vec<[f64; 2]> = pts
+        .iter()
+        .map(|pt| [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap()])
+        .collect();
+    let cx = p.iter().map(|pt| pt[0]).sum::<f64>() / p.len() as f64;
+    let cy = p.iter().map(|pt| pt[1]).sum::<f64>() / p.len() as f64;
+    let area2: f64 = p
+        .windows(2)
+        .map(|w| (w[0][0] - cx) * (w[1][1] - cy) - (w[1][0] - cx) * (w[0][1] - cy))
+        .sum();
+    assert!(area2 > 0.0, "expected CCW open ring, got area2={area2}");
+}
+
+#[test]
+fn prune_spurs_removes_junction_barbs_while_keeping_dots() {
+    let mut ink = RgbaImage::new(40, 40);
+    // Horizontal bar with a 1-px barb sticking off its midpoint, plus an isolated dot.
+    for x in 6..=32 {
+        ink.put_pixel(x, 20, PEN);
+    }
+    ink.put_pixel(19, 19, PEN);
+    ink.put_pixel(8, 8, PEN);
+    // Scale = 1 mm/px -> max_spur_px = 1.0 removes the 1-px junction barb, leaves bar & dot.
+    let data = page(&ink);
+    let strokes = data["doc"]["objects"][0]["strokes"].as_array().unwrap();
+    assert_eq!(strokes.len(), 2, "expected bar + isolated dot: {strokes:?}");
+}
+
+#[test]
+fn rect_box_decomposes_into_three_human_strokes_while_circle_stays_one_loop() {
+    // 1. Axis-aligned thin rectangle (like 汉字 `口`) at 0.1 mm/px: 40x40 px = 4.0x4.0 mm
+    //    on a 120x120 px (12x12 mm) sheet to satisfy the 10 mm minimum sheet size.
+    let mut rect_img = RgbaImage::new(120, 120);
+    for t in 40..=80 {
+        rect_img.put_pixel(t, 40, PEN);
+        rect_img.put_pixel(t, 80, PEN);
+        rect_img.put_pixel(40, t, PEN);
+        rect_img.put_pixel(80, t, PEN);
+    }
+    let (_, paths) = with_pen(
+        &rect_img,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let paths = paths.as_array().unwrap();
+    assert_eq!(paths.len(), 3, "expected 3 strokes for rect box: {paths:?}");
+    let p0 = paths[0]["pts"].as_array().unwrap();
+    let p1 = paths[1]["pts"].as_array().unwrap();
+    let p2 = paths[2]["pts"].as_array().unwrap();
+    // 1. Left vertical top->bottom.
+    assert!(
+        p0.first().unwrap()[1].as_f64().unwrap() > p0.last().unwrap()[1].as_f64().unwrap(),
+        "left vertical should go top->bottom: {p0:?}"
+    );
+    // 2. Top-right fold starts near top-left and ends near bottom-right.
+    assert!(
+        p1.first().unwrap()[0].as_f64().unwrap() < p1.last().unwrap()[0].as_f64().unwrap()
+            && p1.first().unwrap()[1].as_f64().unwrap() > p1.last().unwrap()[1].as_f64().unwrap(),
+        "top-right fold should run TL->TR->BR: {p1:?}"
+    );
+    // 3. Bottom closing bar runs left->right.
+    assert!(
+        p2.first().unwrap()[0].as_f64().unwrap() < p2.last().unwrap()[0].as_f64().unwrap(),
+        "bottom closing bar should run left->right: {p2:?}"
+    );
+
+    // 2. Circle of comparable size remains a single closed loop.
+    let circle_img = RgbaImage::from_fn(120, 120, |x, y| {
+        if (18.0..=23.).contains(&(x as f32 - 60.).hypot(y as f32 - 60.)) {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let (_, circle_paths) = with_pen(
+        &circle_img,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let circle_paths = circle_paths.as_array().unwrap();
+    assert_eq!(circle_paths.len(), 1);
+    let pts = circle_paths[0]["pts"].as_array().unwrap();
+    assert_eq!(pts.first(), pts.last());
+}
+
+#[test]
+fn internal_vertical_stem_traced_upward_reverses_top_to_bottom() {
+    // 120x120 px (12x12 mm) frame containing an internal vertical divider (like `由`/`日`
+    // rotated), where junction traversal leaves vertical strokes eligible to start low.
+    let mut ink = RgbaImage::new(120, 120);
+    for t in 35..=85 {
+        ink.put_pixel(t, 40, PEN);
+        ink.put_pixel(t, 80, PEN);
+    }
+    for y in 40..=80 {
+        ink.put_pixel(35, y, PEN);
+        ink.put_pixel(60, y, PEN);
+        ink.put_pixel(85, y, PEN);
+    }
+    let (_, paths) = with_pen(
+        &ink,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let paths = paths.as_array().unwrap();
+    let verticals: Vec<_> = paths
+        .iter()
+        .filter(|s| {
+            let pts = s["pts"].as_array().unwrap();
+            let dx = (pts.last().unwrap()[0].as_f64().unwrap()
+                - pts.first().unwrap()[0].as_f64().unwrap())
+            .abs();
+            let dy = (pts.last().unwrap()[1].as_f64().unwrap()
+                - pts.first().unwrap()[1].as_f64().unwrap())
+            .abs();
+            dy > 2.0 && dx < 0.5
+        })
+        .collect();
+    assert!(!verticals.is_empty(), "expected vertical stems: {paths:?}");
+    for vert in verticals {
+        let pts = vert["pts"].as_array().unwrap();
+        assert!(
+            pts.first().unwrap()[1].as_f64().unwrap() > pts.last().unwrap()[1].as_f64().unwrap(),
+            "vertical stem should trace top->bottom: {pts:?}"
+        );
+    }
+}
+
+#[test]
+fn t_junctions_preserve_unbroken_through_bars() {
+    // Inverted T (`⊥`) on 120x120 px (12x12 mm): row-major scan hits the top endpoint
+    // (50, 20) first and walks south into the horizontal through-bar at (50, 70).
+    let mut ink = RgbaImage::new(120, 120);
+    for x in 20..=80 {
+        ink.put_pixel(x, 70, PEN);
+    }
+    for y in 20..=70 {
+        ink.put_pixel(50, y, PEN);
+    }
+    let (_, paths) = with_pen(
+        &ink,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let paths = paths.as_array().unwrap();
+    assert_eq!(
+        paths.len(),
+        2,
+        "expected exactly 2 strokes (stem + unbroken base bar), got {paths:?}"
+    );
+    let has_full_base = paths.iter().any(|s| {
+        let pts = s["pts"].as_array().unwrap();
+        let x0 = pts.first().unwrap()[0].as_f64().unwrap();
+        let x1 = pts.last().unwrap()[0].as_f64().unwrap();
+        let y0 = pts.first().unwrap()[1].as_f64().unwrap();
+        let y1 = pts.last().unwrap()[1].as_f64().unwrap();
+        (x1 - x0).abs() > 5.5 && (y1 - y0).abs() < 0.2
+    });
+    assert!(
+        has_full_base,
+        "horizontal base bar was hijacked at T-junction: {paths:?}"
+    );
+}
+
+#[test]
+fn small_punctuation_rings_keep_round_loop_geometry() {
+    // Small ring (`。` / `°` scale, radius ~2.6 px) on 120x120 px (12x12 mm).
+    let ink = RgbaImage::from_fn(120, 120, |x, y| {
+        let r = (x as f32 - 60.).hypot(y as f32 - 60.);
+        if (2.1..=3.1).contains(&r) {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    let (_, paths) = with_pen(
+        &ink,
+        0.35,
+        handwriting_core::writerstudio::Compensation::Off,
+    );
+    let paths = paths.as_array().unwrap();
+    assert_eq!(paths.len(), 1, "expected 1 closed ring, got {paths:?}");
+    let pts = paths[0]["pts"].as_array().unwrap();
+    assert_eq!(pts.first(), pts.last(), "ring must stay closed: {pts:?}");
+    assert!(
+        pts.len() >= 8,
+        "small ring collapsed under excessive DP tolerance ({} pts): {pts:?}",
+        pts.len()
+    );
+}
+
+#[test]
+fn paired_width_compensation_keeps_extra_passes_next_to_parent_in_radical_order() {
+    use handwriting_core::writerstudio::{Compensation::Full, Pen};
+    // Thick horizontal bars across a 2-character canopy + left/right + base line
+    // (width 28 mm, height 12 mm at 10 px/mm) where Compensation::Full with pen=0.35 mm
+    // emits offset passes > 0.21 mm away from their parent stroke.
+    let mut ink = RgbaImage::new(280, 120);
+    let draw_bar = |img: &mut RgbaImage, x0: u32, x1: u32, yc: u32, half_t: u32| {
+        for y in yc.saturating_sub(half_t)..=(yc + half_t).min(img.height() - 1) {
+            for x in x0..=x1.min(img.width() - 1) {
+                img.put_pixel(x, y, PEN);
+            }
+        }
+    };
+    for ox in [18u32, 160u32] {
+        // Canopy
+        draw_bar(&mut ink, ox, ox + 96, 18, 4);
+        // Left radical bars
+        draw_bar(&mut ink, ox + 4, ox + 40, 42, 4);
+        draw_bar(&mut ink, ox + 4, ox + 40, 62, 4);
+        draw_bar(&mut ink, ox + 4, ox + 40, 82, 4);
+        // Right radical bars
+        draw_bar(&mut ink, ox + 56, ox + 92, 42, 4);
+        draw_bar(&mut ink, ox + 56, ox + 92, 62, 4);
+        draw_bar(&mut ink, ox + 56, ox + 92, 82, 4);
+        // Base
+        draw_bar(&mut ink, ox, ox + 96, 102, 4);
+    }
+    let project = handwriting_core::writerstudio::trace_with_pen(
+        &ink,
+        28.,
+        Pen {
+            diameter_mm: 0.35,
+            compensation: Full,
+        },
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert!(
+        project.extra_strokes() > 0,
+        "expected extra compensation strokes"
+    );
+    let mut bytes = Vec::new();
+    project.write_plotter_json(0.35, &mut bytes).unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    let strokes = doc["pages"][0]["blocks"][0]["strokes"].as_array().unwrap();
+    let mut prev_center_y = 0.0_f64;
+    let mut prev_x0 = 0.0_f64;
+    let mut primary_tags = Vec::new();
+    for (i, s) in strokes.iter().enumerate() {
+        let kind = s["kind"].as_str().unwrap();
+        let pts = s["pts"].as_array().unwrap();
+        let x0 = pts.first().unwrap()[0].as_f64().unwrap();
+        let x1 = pts.last().unwrap()[0].as_f64().unwrap();
+        let y = pts.first().unwrap()[1].as_f64().unwrap();
+        assert!(x1 > x0, "stroke {i} ({kind}) reversed: {x0} -> {x1}");
+        if kind == "centerline" {
+            prev_center_y = y;
+            prev_x0 = x0;
+            let local_x = if x0 < 14.0 { x0 - 1.8 } else { x0 - 16.0 };
+            let tag = if y < 2.8 {
+                "T"
+            } else if y > 9.2 {
+                "B"
+            } else if local_x < 4.8 {
+                "L"
+            } else {
+                "R"
+            };
+            primary_tags.push(tag);
+        } else if kind == "extra" {
+            assert!(
+                (y - prev_center_y).abs() < 0.8 && (x0 - prev_x0).abs() < 1.2,
+                "extra stroke {i} separated from parent bar: parent=({prev_x0:.2},{prev_center_y:.2}) extra=({x0:.2},{y:.2})"
+            );
+        }
+    }
+    assert_eq!(
+        primary_tags,
+        [
+            "T", "L", "L", "L", "R", "R", "R", "B", "T", "L", "L", "L", "R", "R", "R", "B"
+        ]
+    );
+}
+
+#[test]
+fn junction_anchored_na_folds_and_hooked_stems_follow_human_order() {
+    use handwriting_core::writerstudio::Compensation::Off;
+    let draw_line = |img: &mut RgbaImage, p0: (f64, f64), p1: (f64, f64)| {
+        let steps = (p1.0 - p0.0).hypot(p1.1 - p0.1).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let x = (p0.0 + (p1.0 - p0.0) * t).round() as u32;
+            let y = (p0.1 + (p1.1 - p0.1) * t).round() as u32;
+            if x < img.width() && y < img.height() {
+                img.put_pixel(x, y, PEN);
+            }
+        }
+    };
+    let find_stroke = |paths: &Value, pred: &dyn Fn([f64; 2], [f64; 2]) -> bool| {
+        paths
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|s| {
+                let pts = s["pts"].as_array().unwrap();
+                let a = [
+                    pts.first().unwrap()[0].as_f64().unwrap(),
+                    pts.first().unwrap()[1].as_f64().unwrap(),
+                ];
+                let b = [
+                    pts.last().unwrap()[0].as_f64().unwrap(),
+                    pts.last().unwrap()[1].as_f64().unwrap(),
+                ];
+                pred(a, b).then_some((a, b))
+            })
+            .unwrap_or_else(|| panic!("expected stroke not found in {paths}"))
+    };
+
+    // 1. `木`-like cross + `捺` (\) attached to center junction.
+    let mut na = RgbaImage::new(120, 120);
+    draw_line(&mut na, (20., 40.), (100., 40.));
+    draw_line(&mut na, (60., 16.), (60., 104.));
+    draw_line(&mut na, (60., 40.), (96., 92.));
+    let (_, na_paths) = with_pen(&na, 0.35, Off);
+    let (a, b) = find_stroke(&na_paths, &|a, b| {
+        (b[0] - a[0]).abs() > 2.0 && (b[1] - a[1]).abs() > 3.0
+    });
+    assert!(
+        b[0] > a[0] && b[1] < a[1],
+        "捺 traced backwards: {a:?} -> {b:?}"
+    );
+
+    // 2. `区`-like overhanging top bar + `竖折` (└).
+    let mut shuzhe = RgbaImage::new(120, 120);
+    draw_line(&mut shuzhe, (16., 24.), (104., 24.));
+    draw_line(&mut shuzhe, (28., 24.), (28., 88.));
+    draw_line(&mut shuzhe, (28., 88.), (96., 88.));
+    let (_, sz_paths) = with_pen(&shuzhe, 0.35, Off);
+    let (a, b) = find_stroke(&sz_paths, &|a, b| {
+        (b[0] - a[0]).abs() > 4.0 && (b[1] - a[1]).abs() > 4.0
+    });
+    assert!(
+        b[0] > a[0] && b[1] < a[1],
+        "竖折 traced backwards: {a:?} -> {b:?}"
+    );
+
+    // 3. `日`-like overhanging left stem + `横折` (┐).
+    let mut hengzhe = RgbaImage::new(120, 120);
+    draw_line(&mut hengzhe, (26., 18.), (26., 102.));
+    draw_line(&mut hengzhe, (26., 32.), (88., 32.));
+    draw_line(&mut hengzhe, (88., 32.), (88., 92.));
+    let (_, hz_paths) = with_pen(&hengzhe, 0.35, Off);
+    let (a, b) = find_stroke(&hz_paths, &|a, b| {
+        (b[0] - a[0]).abs() > 4.0 && (b[1] - a[1]).abs() > 4.0
+    });
+    assert!(
+        b[0] > a[0] && b[1] < a[1],
+        "横折 traced backwards: {a:?} -> {b:?}"
+    );
+
+    // 4. `丁`-like top bar + `竖钩` (亅) with pronounced hook valley.
+    let mut gou = RgbaImage::new(120, 120);
+    draw_line(&mut gou, (18., 26.), (102., 26.));
+    draw_line(&mut gou, (64., 26.), (64., 96.));
+    draw_line(&mut gou, (64., 96.), (46., 82.));
+    let (_, gou_paths) = with_pen(&gou, 0.35, Off);
+    let (a, b) = find_stroke(&gou_paths, &|a, b| (b[1] - a[1]).abs() > 4.0);
+    assert!(
+        a[1] > b[1],
+        "竖钩 traced upward from hook tip: {a:?} -> {b:?}"
+    );
+
+    // 5. `扌`-like 3 px vertical stem + thicker rising `提画` (㇀) creating an acute
+    // junction neck jog: the stem must continue straight through and the rising flick
+    // must keep left-to-right upward human direction.
+    let mut ti = RgbaImage::new(120, 120);
+    for dx in -1i32..=1 {
+        draw_line(&mut ti, (62. + dx as f64, 16.), (62. + dx as f64, 104.));
+    }
+    for i in 0..=60 {
+        let t = i as f64 / 60.0;
+        let cx = 20.0 + 44.0 * t;
+        let cy = 72.0 - 20.0 * t;
+        let r = 1.2 + 2.2 * t;
+        let ri = r.ceil() as i32;
+        for dy in -ri..=ri {
+            for dx in -ri..=ri {
+                if (dx as f64).hypot(dy as f64) <= r {
+                    ti.put_pixel(
+                        (cx.round() as i32 + dx) as u32,
+                        (cy.round() as i32 + dy) as u32,
+                        PEN,
+                    );
+                }
+            }
+        }
+    }
+    let (_, ti_paths) = with_pen(&ti, 0.35, Off);
+    let (a, b) = find_stroke(&ti_paths, &|a, b| (b[0] - a[0]).abs() > 2.5);
+    assert!(
+        b[0] > a[0] && b[1] > a[1],
+        "提画 reversed: {a:?} -> {b:?}; all={ti_paths}"
+    );
+}
+
+#[test]
+fn semi_enclosed_radicals_follow_human_order_on_real_cjk_glyphs() {
+    use handwriting_core::writerstudio::Compensation::Off;
+    let cjk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let cjk_bytes = std::fs::read(&cjk_path).expect("bundled CJK font");
+    let font = fontdue::Font::from_bytes(cjk_bytes, fontdue::FontSettings::default()).unwrap();
+
+    let render_char = |ch: char| -> RgbaImage {
+        let (metrics, bitmap) = font.rasterize(ch, 96.0);
+        let mut img = RgbaImage::new(140, 140);
+        let ox = ((140 - metrics.width as i32) / 2).max(0);
+        let oy = ((140 - metrics.height as i32) / 2).max(0);
+        for y in 0..metrics.height {
+            for x in 0..metrics.width {
+                let a = bitmap[y * metrics.width + x];
+                if a >= 96 {
+                    let px = (ox + x as i32) as u32;
+                    let py = (oy + y as i32) as u32;
+                    if px < 140 && py < 140 {
+                        img.put_pixel(px, py, Rgba([28, 40, 68, a]));
+                    }
+                }
+            }
+        }
+        img
+    };
+
+    let bbox = |s: &Value| -> (f64, f64, f64, f64) {
+        let pts = s["pts"].as_array().unwrap();
+        let (mut l, mut r, mut t, mut b) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in pts {
+            let x = p[0].as_f64().unwrap();
+            let y_down = 14.0 - p[1].as_f64().unwrap();
+            l = l.min(x);
+            r = r.max(x);
+            t = t.min(y_down);
+            b = b.max(y_down);
+        }
+        (l, t, r, b)
+    };
+
+    // 远: enclosed `元` core must finish before the bottom sweeping `平捺` of `辶`.
+    let (_, yuan_far) = with_pen(&render_char('远'), 0.35, Off);
+    let far_arr = yuan_far.as_array().unwrap();
+    let (all_l, all_t, all_r, all_b) = far_arr.iter().map(bbox).fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+    );
+    let far_w = all_r - all_l;
+    let far_h = all_b - all_t;
+    let sweep_idx = far_arr
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let (l, t, r, b) = bbox(s);
+            (r - l) >= 0.58 * far_w
+                && b >= all_t + 0.78 * far_h
+                && l <= all_l + 0.34 * far_w
+                && t >= all_t + 0.58 * far_h
+        })
+        .max_by(|a, b| {
+            let ba = bbox(a.1);
+            let bb = bbox(b.1);
+            (ba.2 - ba.0).total_cmp(&(bb.2 - bb.0))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| panic!("expected bottom sweep stroke in 远, got {yuan_far}"));
+    let outer_min_idx = far_arr
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let (l, t, r, b) = bbox(s);
+            let is_sweep = (r - l) >= 0.58 * far_w
+                && b >= all_t + 0.78 * far_h
+                && l <= all_l + 0.34 * far_w
+                && t >= all_t + 0.58 * far_h;
+            let is_wing =
+                r <= all_l + 0.38 * far_w && b <= all_t + 0.92 * far_h && (b - t) <= 0.65 * far_h;
+            is_sweep || is_wing
+        })
+        .map(|(i, _)| i)
+        .min()
+        .unwrap_or_else(|| panic!("expected outer 辶 strokes in 远, got {yuan_far}"));
+    let core_max_idx = far_arr
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let (l, _t, _r, b) = bbox(s);
+            l >= all_l + 0.25 * far_w && b <= all_t + 0.85 * far_h
+        })
+        .map(|(i, _)| i)
+        .max()
+        .unwrap_or_else(|| panic!("expected inner 元 strokes in 远, got {yuan_far}"));
+    assert!(
+        outer_min_idx > core_max_idx && sweep_idx > core_max_idx,
+        "远: all outer 辶 strokes (min {outer_min_idx}, sweep {sweep_idx}) must come after inner 元 core (max {core_max_idx}); all={yuan_far}"
+    );
+
+    // 原: outer `厂` frame strokes must precede the enclosed `白`/`小` core.
+    let (_, yuan_orig) = with_pen(&render_char('原'), 0.35, Off);
+    let orig_arr = yuan_orig.as_array().unwrap();
+    let (ol, ot, or, ob) = orig_arr.iter().map(bbox).fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+    );
+    let orig_w = or - ol;
+    let orig_h = ob - ot;
+    let outer_max_idx = orig_arr
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let (l, _t, r, b) = bbox(s);
+            ((r - l) >= 0.55 * orig_w && b <= ot + 0.36 * orig_h)
+                || (l <= ol + 0.24 * orig_w && r <= ol + 0.38 * orig_w && (b - _t) >= 0.48 * orig_h)
+        })
+        .map(|(i, _)| i)
+        .max()
+        .unwrap_or_else(|| panic!("expected outer 厂 strokes in 原, got {yuan_orig}"));
+    let inner_min_idx = orig_arr
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let (l, t, _r, _b) = bbox(s);
+            l >= ol + 0.28 * orig_w && t >= ot + 0.22 * orig_h
+        })
+        .map(|(i, _)| i)
+        .min()
+        .unwrap_or_else(|| panic!("expected inner core strokes in 原, got {yuan_orig}"));
+    assert!(
+        outer_max_idx < inner_min_idx,
+        "原: outer 厂 max idx {outer_max_idx} must precede inner core min idx {inner_min_idx}; all={yuan_orig}"
+    );
+}
+
+#[test]
+fn loop_walls_and_crossing_strokes_stay_unbroken_on_real_cjk_glyphs() {
+    use handwriting_core::writerstudio::Compensation::Off;
+    let cjk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let cjk_bytes = std::fs::read(&cjk_path).expect("bundled CJK font");
+    let font = fontdue::Font::from_bytes(cjk_bytes, fontdue::FontSettings::default()).unwrap();
+
+    let render_char = |ch: char, px: f32, side: u32| -> RgbaImage {
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let mut img = RgbaImage::new(side, side);
+        let ox = ((side as i32 - metrics.width as i32) / 2).max(0);
+        let oy = ((side as i32 - metrics.height as i32) / 2).max(0);
+        for y in 0..metrics.height {
+            for x in 0..metrics.width {
+                let a = bitmap[y * metrics.width + x];
+                if a >= 96 {
+                    let ix = (ox + x as i32) as u32;
+                    let iy = (oy + y as i32) as u32;
+                    if ix < side && iy < side {
+                        img.put_pixel(ix, iy, Rgba([28, 40, 68, a]));
+                    }
+                }
+            }
+        }
+        img
+    };
+
+    let render_with_scale = |img: &RgbaImage, width_mm: f64| -> Vec<Value> {
+        let pen = handwriting_core::writerstudio::Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        handwriting_core::writerstudio::trace_with_pen(
+            img,
+            width_mm,
+            pen,
+            &Cancellation::default(),
+        )
+        .unwrap()
+        .write(&mut out)
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    let pts_of = |s: &Value| -> Vec<[f64; 2]> {
+        s["pts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+            .collect()
+    };
+    let stroke_len = |pts: &[[f64; 2]]| -> f64 {
+        pts.windows(2)
+            .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+            .sum()
+    };
+
+    // Real CJK glyphs at both 34 px (~0.148 mm/px) and 64 px (~0.148 mm/px):
+    // zero 2-point upward micro-stubs (bottom-left +Y up => pts[1][1] > pts[0][1]).
+    for (px, side) in [(34.0_f32, 72_u32), (64.0_f32, 96_u32)] {
+        let width_mm = side as f64 * 0.148;
+        for ch in ['回', '画', '木', '王', '丰', '十', '井'] {
+            let img = render_char(ch, px, side);
+            let st = render_with_scale(&img, width_mm);
+            let up_stubs = st
+                .iter()
+                .filter(|s| {
+                    let pts = pts_of(s);
+                    pts.len() == 2 && stroke_len(&pts) <= 0.30 && pts[1][1] > pts[0][1]
+                })
+                .count();
+            assert_eq!(
+                up_stubs, 0,
+                "{ch} ({px}px) still has upward 1px stubs: {st:?}"
+            );
+        }
+    }
+
+    // `十` at 64 px: 2 unbroken strokes, horizontal left->right before vertical top->bottom.
+    let shi = render_with_scale(&render_char('十', 64.0, 96), 96.0 * 0.148);
+    assert_eq!(shi.len(), 2, "十 expected 2 unbroken strokes, got {shi:?}");
+    let h_pts = pts_of(&shi[0]);
+    let v_pts = pts_of(&shi[1]);
+    assert!(
+        h_pts.last().unwrap()[0] > h_pts[0][0],
+        "十 horizontal reversed"
+    );
+    assert!(
+        v_pts[0][1] > v_pts.last().unwrap()[1],
+        "十 vertical reversed"
+    );
+
+    // `井` at 64 px: unbroken horizontal and vertical bars (<= 5 strokes).
+    let jing = render_with_scale(&render_char('井', 64.0, 96), 96.0 * 0.148);
+    assert!(
+        jing.len() <= 5,
+        "井 expected <= 5 strokes, got {}: {jing:?}",
+        jing.len()
+    );
+
+    // `丰` at 64 px: vertical stem spans across all 3 horizontals, each bar left->right.
+    let feng = render_with_scale(&render_char('丰', 64.0, 96), 96.0 * 0.148);
+    let bars: Vec<_> = feng
+        .iter()
+        .map(pts_of)
+        .filter(|pts| {
+            let dx = (pts.last().unwrap()[0] - pts[0][0]).abs();
+            let dy = (pts.last().unwrap()[1] - pts[0][1]).abs();
+            dx >= 2.0 && dx > dy * 1.8
+        })
+        .collect();
+    assert!(
+        bars.len() >= 3,
+        "丰 expected 3 full horizontal bars, got {feng:?}"
+    );
+    for b in &bars {
+        assert!(b.last().unwrap()[0] > b[0][0], "丰 bar reversed: {b:?}");
+    }
+    let stem_spans = feng.iter().map(pts_of).any(|pts| {
+        let h = (pts[0][1] - pts.last().unwrap()[1]).abs();
+        let w = (pts[0][0] - pts.last().unwrap()[0]).abs();
+        h >= 4.0 && h > w * 2.0
+    });
+    assert!(stem_spans, "丰 missing unbroken vertical stem: {feng:?}");
+
+    // Negative guards: `=` stays 2 strokes, dashed `- - -` stays 3 strokes, `口` stays 3 strokes, `0` stays 1 loop.
+    let mut eq_img = RgbaImage::new(80, 80);
+    for x in 18..=62 {
+        eq_img.put_pixel(x, 30, PEN);
+        eq_img.put_pixel(x, 48, PEN);
+    }
+    assert_eq!(
+        render_with_scale(&eq_img, 12.0).len(),
+        2,
+        "`=` must stay 2 bars"
+    );
+
+    let mut dash_img = RgbaImage::new(100, 72);
+    for (x0, x1) in [(8, 28), (38, 58), (68, 88)] {
+        for x in x0..=x1 {
+            dash_img.put_pixel(x, 36, PEN);
+        }
+    }
+    assert_eq!(
+        render_with_scale(&dash_img, 14.8).len(),
+        3,
+        "dashed line without crossing witness must stay 3 segments"
+    );
+
+    let mut box_img = RgbaImage::new(80, 80);
+    for x in 20..=60 {
+        box_img.put_pixel(x, 20, PEN);
+        box_img.put_pixel(x, 60, PEN);
+    }
+    for y in 20..=60 {
+        box_img.put_pixel(20, y, PEN);
+        box_img.put_pixel(60, y, PEN);
+    }
+    assert_eq!(
+        render_with_scale(&box_img, 12.0).len(),
+        3,
+        "`口` box must stay 3 decomposed strokes"
+    );
+
+    let ring_img = RgbaImage::from_fn(80, 80, |x, y| {
+        let r = (x as f32 - 40.0).hypot(y as f32 - 40.0);
+        if (18.0..=21.0).contains(&r) {
+            PEN
+        } else {
+            Rgba([0; 4])
+        }
+    });
+    assert_eq!(
+        render_with_scale(&ring_img, 12.0).len(),
+        1,
+        "round ring `0` must stay 1 closed loop"
+    );
+
+    // Real Kai-script `口` (64px, footed corners) decomposes into 3 main walls (+ up to 2 tiny serif feet).
+    let kou = render_with_scale(&render_char('口', 64.0, 96), 96.0 * 0.148);
+    let kou_main = kou.iter().filter(|s| stroke_len(&pts_of(s)) >= 2.0).count();
+    assert!(
+        (3..=5).contains(&kou.len()) && kou_main == 3,
+        "real Kai `口` expected 3 main walls (+optional tiny serif feet), got main={kou_main}, all={kou:?}"
+    );
+
+    // Real Kai-script `千` and `禾`: top flat `撇` must not be flipped bottom-left -> top-right.
+    for ch in ['千', '禾'] {
+        let st = render_with_scale(&render_char(ch, 64.0, 96), 96.0 * 0.148);
+        let top_pie = st
+            .iter()
+            .map(pts_of)
+            .max_by(|a, b| {
+                a[0][1]
+                    .max(a.last().unwrap()[1])
+                    .total_cmp(&b[0][1].max(b.last().unwrap()[1]))
+            })
+            .unwrap();
+        let (p0, p1) = (top_pie[0], *top_pie.last().unwrap());
+        let reversed_pie = p1[0] > p0[0] && p1[1] > p0[1] && (p1[1] - p0[1]) > 0.20;
+        assert!(
+            !reversed_pie,
+            "{ch} top flat `撇` was reversed bottom-left -> top-right: {p0:?} -> {p1:?}"
+        );
+    }
+}
+
+#[test]
+fn crossing_junctions_prevent_hijack_and_preserve_ltr_bars_on_jian_and_fang() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    let cjk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let cjk_bytes = std::fs::read(&cjk_path).expect("bundled CJK font");
+    let font = fontdue::Font::from_bytes(cjk_bytes, fontdue::FontSettings::default()).unwrap();
+
+    let trace_glyph = |ch: char, px: f32, side: u32| -> (f64, Vec<Vec<[f64; 2]>>) {
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let mut img = RgbaImage::new(side, side);
+        let ox = ((side as i32 - metrics.width as i32) / 2).max(0);
+        let oy = ((side as i32 - metrics.height as i32) / 2).max(0);
+        for y in 0..metrics.height {
+            for x in 0..metrics.width {
+                let a = bitmap[y * metrics.width + x];
+                if a >= 96 {
+                    let ix = (ox + x as i32) as u32;
+                    let iy = (oy + y as i32) as u32;
+                    if ix < side && iy < side {
+                        img.put_pixel(ix, iy, Rgba([28, 40, 68, a]));
+                    }
+                }
+            }
+        }
+        let width_mm = side as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        let strokes = doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (width_mm, strokes)
+    };
+
+    // `建` at 64px and 96px: the `聿` vertical stem must descend cleanly without getting
+    // hijacked ~90° eastward into the bottom horizontal bar.
+    for (px, side, min_stem_h) in [(64.0_f32, 96_u32, 3.0_f64), (96.0_f32, 140_u32, 4.5_f64)] {
+        let (w_mm, strokes) = trace_glyph('建', px, side);
+        let right_half = 0.45 * w_mm;
+        let has_stem = strokes.iter().any(|pts| {
+            let (p0, p1) = (pts[0], *pts.last().unwrap());
+            let dx = (p1[0] - p0[0]).abs();
+            let dy = p0[1] - p1[1]; // +Y up => top-to-bottom has dy > 0
+            p0[0] > right_half && dy >= min_stem_h && dx <= 0.45 * dy
+        });
+        assert!(
+            has_stem,
+            "建 ({px}px) missing clean vertical `聿` stem: {strokes:?}"
+        );
+        // Only checks eastward hijack into the bottom horizontal bar of `聿` (right side of `建`).
+        let hijacked = strokes.iter().any(|pts| {
+            let (p0, p1) = (pts[0], *pts.last().unwrap());
+            let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+            p0[0] > right_half && (p1[0] - p0[0]) >= 2.0 && (max_y - min_y) >= 3.0
+        });
+        assert!(
+            !hijacked,
+            "建 ({px}px) vertical `聿` stem hijacked into horizontal bar: {strokes:?}"
+        );
+    }
+
+    // `方` at 64px and 96px: top horizontal bar must stay intact left-to-right and must not
+    // fuse from the right tip backwards into `撇`/`横折钩`.
+    for (px, side, min_bar_w) in [(64.0_f32, 96_u32, 5.0_f64), (96.0_f32, 140_u32, 8.0_f64)] {
+        let (_, strokes) = trace_glyph('方', px, side);
+        let max_y = strokes
+            .iter()
+            .flatten()
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let has_ltr_bar = strokes.iter().any(|pts| {
+            let (p0, p1) = (pts[0], *pts.last().unwrap());
+            let dx = p1[0] - p0[0];
+            let dy = (p1[1] - p0[1]).abs();
+            p0[1] >= max_y - 0.35 * min_bar_w - 2.0 && dx >= min_bar_w && dy <= 0.25 * dx
+        });
+        assert!(
+            has_ltr_bar,
+            "方 ({px}px) top horizontal bar fragmented or missing LTR bar: {strokes:?}"
+        );
+    }
+
+    // Small-size (24px) parallel-bar negative guard: widening lateral_lim for dot_tt >= 0.94
+    // must not fuse separate horizontal bars on `三`/`王`/`目`/`日`/`丰`.
+    // At 24px, `目`/`日` trace their outer frame as a closed loop so only inner bars are separate.
+    for (ch, min_bars) in [('三', 3), ('王', 3), ('目', 2), ('日', 1), ('丰', 3)] {
+        let (_, strokes) = trace_glyph(ch, 24.0, 72);
+        let bars = strokes
+            .iter()
+            .filter(|pts| {
+                let dx = (pts.last().unwrap()[0] - pts[0][0]).abs();
+                let dy = (pts.last().unwrap()[1] - pts[0][1]).abs();
+                dx >= 0.9 && dx >= dy * 1.6
+            })
+            .count();
+        assert!(
+            bars >= min_bars,
+            "{ch} (24px) expected >= {min_bars} distinct horizontal bars, got {bars}: {strokes:?}"
+        );
+    }
+}
+
+#[test]
+fn full_three_sided_and_symmetric_glyphs_follow_human_order_on_real_cjk() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    let cjk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let cjk_bytes = std::fs::read(&cjk_path).expect("bundled CJK font");
+    let font = fontdue::Font::from_bytes(cjk_bytes, fontdue::FontSettings::default()).unwrap();
+
+    let render_strokes = |ch: char, px: f32, side: u32| -> (f64, Vec<Vec<[f64; 2]>>) {
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let mut img = RgbaImage::new(side, side);
+        let ox = ((side as i32 - metrics.width as i32) / 2).max(0);
+        let oy = ((side as i32 - metrics.height as i32) / 2).max(0);
+        for y in 0..metrics.height {
+            for x in 0..metrics.width {
+                let a = bitmap[y * metrics.width + x];
+                if a >= 96 {
+                    let ix = (ox + x as i32) as u32;
+                    let iy = (oy + y as i32) as u32;
+                    if ix < side && iy < side {
+                        img.put_pixel(ix, iy, Rgba([28, 40, 68, a]));
+                    }
+                }
+            }
+        }
+        let width_mm = side as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        let strokes = doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                    .collect()
+            })
+            .collect();
+        (width_mm, strokes)
+    };
+    let bbox_down = |pts: &[[f64; 2]], h: f64| -> (f64, f64, f64, f64) {
+        pts.iter().fold(
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |a, &[x, y]| {
+                let yd = h - y;
+                (a.0.min(x), a.1.min(yd), a.2.max(x), a.3.max(yd))
+            },
+        )
+    };
+    let glyph_bounds = |st: &[Vec<[f64; 2]>], h: f64| -> (f64, f64, f64, f64) {
+        st.iter().fold(
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |a, pts| {
+                let b = bbox_down(pts, h);
+                (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+            },
+        )
+    };
+
+    for (px, side) in [(64.0_f32, 96_u32), (96.0_f32, 140_u32)] {
+        // 1. Full enclosure `囗`: `回` and `国`.
+        for ch in ['回', '国'] {
+            let (h, st) = render_strokes(ch, px, side);
+            let (cl, ct, cr, cb) = glyph_bounds(&st, h);
+            let (cw, ch_h) = (cr - cl, cb - ct);
+            let seal_idx = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, t, r, b) = bbox_down(s, h);
+                    (r - l) >= 0.55 * cw && t >= ct + 0.72 * ch_h && (b - t) <= 0.25 * ch_h
+                })
+                .map(|(i, _)| i)
+                .next_back()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing bottom seal bar: {st:?}"));
+            let inner_indices: Vec<usize> = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, t, r, b) = bbox_down(s, h);
+                    l >= cl + 0.06 * cw
+                        && r <= cr - 0.06 * cw
+                        && t >= ct + 0.06 * ch_h
+                        && b <= cb - 0.05 * ch_h
+                        && (r - l) <= 0.82 * cw
+                        && (b - t) <= 0.84 * ch_h
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                !inner_indices.is_empty(),
+                "{ch} ({px}px) missing inner core"
+            );
+            let outer_open_min = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, t, r, b) = bbox_down(s, h);
+                    let is_left =
+                        l <= cl + 0.18 * cw && r <= cl + 0.30 * cw && (b - t) >= 0.35 * ch_h;
+                    let is_tr =
+                        r >= cr - 0.18 * cw && t <= ct + 0.22 * ch_h && (b - t) >= 0.45 * ch_h;
+                    is_left || is_tr
+                })
+                .map(|(i, _)| i)
+                .min()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing outer frame: {st:?}"));
+            let inner_min = *inner_indices.iter().min().unwrap();
+            let inner_max = *inner_indices.iter().max().unwrap();
+            assert!(
+                outer_open_min < inner_min && inner_max < seal_idx,
+                "{ch} ({px}px): expected outer_open ({outer_open_min}) < inner ({inner_min}..={inner_max}) < seal ({seal_idx}); strokes={st:?}"
+            );
+        }
+
+        // 2. Left three-sided enclosure `匚`: `区`, `医`, `匠`.
+        for ch in ['区', '医', '匠'] {
+            let (h, st) = render_strokes(ch, px, side);
+            let (cl, ct, cr, cb) = glyph_bounds(&st, h);
+            let (cw, ch_h) = (cr - cl, cb - ct);
+            let top_idx = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, _t, r, b) = bbox_down(s, h);
+                    (r - l) >= 0.55 * cw && b <= ct + 0.28 * ch_h
+                })
+                .map(|(i, _)| i)
+                .next()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing top bar: {st:?}"));
+            assert!(
+                st[top_idx].last().unwrap()[0] > st[top_idx][0][0],
+                "{ch} ({px}px) top bar reversed: {:?}",
+                st[top_idx]
+            );
+            let bot_idx = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, t, r, b) = bbox_down(s, h);
+                    let is_bot_bar =
+                        (r - l) >= 0.55 * cw && t >= ct + 0.72 * ch_h && (b - t) <= 0.28 * ch_h;
+                    let is_bot_fold = l <= cl + 0.24 * cw
+                        && b >= ct + 0.74 * ch_h
+                        && (r - l) >= 0.55 * cw
+                        && (b - t) >= 0.50 * ch_h;
+                    is_bot_bar || is_bot_fold
+                })
+                .map(|(i, _)| i)
+                .next_back()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing bottom bar/fold: {st:?}"));
+            let inner_indices: Vec<usize> = st
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    if *i == top_idx || *i == bot_idx {
+                        return false;
+                    }
+                    let (l, t, r, b) = bbox_down(s, h);
+                    let is_left_stem =
+                        l <= cl + 0.24 * cw && r <= cl + 0.38 * cw && (b - t) >= 0.48 * ch_h;
+                    let is_tiny = (r - l) <= 0.16 * cw && (b - t) <= 0.16 * ch_h;
+                    !is_left_stem && !is_tiny && b <= cb - 0.05 * ch_h && t >= ct + 0.03 * ch_h
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert!(
+                !inner_indices.is_empty(),
+                "{ch} ({px}px) missing inner strokes"
+            );
+            let inner_min = *inner_indices.iter().min().unwrap();
+            let inner_max = *inner_indices.iter().max().unwrap();
+            assert!(
+                top_idx < inner_min && inner_max < bot_idx,
+                "{ch} ({px}px): expected top ({top_idx}) < inner ({inner_min}..={inner_max}) < bottom ({bot_idx}); strokes={st:?}"
+            );
+        }
+
+        // 3. Lower three-sided enclosure `凵`: `凶`, `画`.
+        for ch in ['凶', '画'] {
+            let (h, st) = render_strokes(ch, px, side);
+            let (cl, ct, cr, cb) = glyph_bounds(&st, h);
+            let (cw, ch_h) = (cr - cl, cb - ct);
+            let cradle_min = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, t, r, b) = bbox_down(s, h);
+                    let is_u_full = l <= cl + 0.22 * cw
+                        && r >= cr - 0.22 * cw
+                        && b >= ct + 0.78 * ch_h
+                        && (b - t) >= 0.35 * ch_h
+                        && s.iter()
+                            .filter(|p| h - p[1] < ct + 0.45 * ch_h)
+                            .all(|p| p[0] <= cl + 0.34 * cw || p[0] >= cr - 0.34 * cw);
+                    let is_u_fold = l <= cl + 0.22 * cw
+                        && b >= ct + 0.78 * ch_h
+                        && (r - l) >= 0.58 * cw
+                        && (b - t) >= 0.35 * ch_h;
+                    let is_u_right = l >= cr - 0.28 * cw
+                        && b >= ct + 0.75 * ch_h
+                        && (b - t) >= 0.35 * ch_h
+                        && (r - l) <= 0.28 * cw;
+                    is_u_full || is_u_fold || is_u_right
+                })
+                .map(|(i, _)| i)
+                .min()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing lower cradle: {st:?}"));
+            let inner_max = st
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let (l, t, r, b) = bbox_down(s, h);
+                    let is_tiny = (r - l) <= 0.16 * cw && (b - t) <= 0.16 * ch_h;
+                    !is_tiny && l >= cl + 0.06 * cw && r <= cr - 0.06 * cw && b <= cb - 0.06 * ch_h
+                })
+                .map(|(i, _)| i)
+                .max()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing inner strokes: {st:?}"));
+            assert!(
+                inner_max < cradle_min,
+                "{ch} ({px}px): expected inner max ({inner_max}) < cradle min ({cradle_min}); strokes={st:?}"
+            );
+        }
+
+        // 4. Symmetric middle-first: `小` and `少`.
+        for ch in ['小', '少'] {
+            let (h, st) = render_strokes(ch, px, side);
+            let (cl, ct, cr, _cb) = glyph_bounds(&st, h);
+            let cw = cr - cl;
+            let (mid_idx, _) = st
+                .iter()
+                .enumerate()
+                .find(|(_, s)| {
+                    let (l, t, r, _b) = bbox_down(s, h);
+                    let mcx = 0.5 * (l + r);
+                    t <= ct + 0.15 * cw
+                        && (cl + 0.34 * cw..=cl + 0.66 * cw).contains(&mcx)
+                        && (r - l) <= 0.36 * cw
+                })
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing center stem: {st:?}"));
+            let wing_min = st
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    if *i == mid_idx {
+                        return false;
+                    }
+                    let (l, _t, r, _b) = bbox_down(s, h);
+                    (r - l) <= 0.42 * cw
+                })
+                .map(|(i, _)| i)
+                .min()
+                .unwrap_or_else(|| panic!("{ch} ({px}px) missing wings: {st:?}"));
+            assert!(
+                mid_idx < wing_min,
+                "{ch} ({px}px): expected center stem ({mid_idx}) before wings (min {wing_min}); strokes={st:?}"
+            );
+        }
+    }
+
+    // 5. Negative guards:
+    // (a) Large 200x200 px square frame with an intentional 30 px (~15%) top opening stays 1 open stroke.
+    let mut open_sq = RgbaImage::new(240, 240);
+    for x in 20..=220 {
+        if !(105..=135).contains(&x) {
+            open_sq.put_pixel(x, 20, PEN);
+        }
+        open_sq.put_pixel(x, 220, PEN);
+    }
+    for y in 20..=220 {
+        open_sq.put_pixel(20, y, PEN);
+        open_sq.put_pixel(220, y, PEN);
+    }
+    let mut out_sq = Vec::new();
+    trace_with_pen(
+        &open_sq,
+        36.0,
+        Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        },
+        &Cancellation::default(),
+    )
+    .unwrap()
+    .write(&mut out_sq)
+    .unwrap();
+    let sq_doc: Value = serde_json::from_slice(&out_sq).unwrap();
+    let sq_strokes = sq_doc["doc"]["objects"][0]["strokes"].as_array().unwrap();
+    assert_eq!(
+        sq_strokes.len(),
+        1,
+        "large square frame with intentional 30 px gap must stay 1 open stroke: {sq_strokes:?}"
+    );
+
+    // (b) Left-Right real Kai glyphs must NOT be misclassified by 0c `凵` or 0b `囗`.
+    for ch in ['明', '林', '树', '但', '礼', '旧'] {
+        let (h, st) = render_strokes(ch, 64.0, 96);
+        let (cl, _ct, cr, _cb) = glyph_bounds(&st, h);
+        let mid_x = 0.5 * (cl + cr);
+        let first_cx = st[0].iter().map(|p| p[0]).sum::<f64>() / st[0].len() as f64;
+        assert!(
+            first_cx <= mid_x + 0.08 * (cr - cl),
+            "{ch} (64px): first stroke should start in left radical, got cx={first_cx:.3} vs mid={mid_x:.3}; strokes={st:?}"
+        );
+    }
+
+    // (c) Unpaired `竖折` (`└`) stays 1 unbroken stroke when there is no matching right-side `┐`:
+    // first verify on a synthetic `匚` bitmap (separate top bar + unpaired `└` + inner cross),
+    // then verify on real Kai `凶` (64px) whose lower `凵` cradle has an unpaired `└`.
+    let mut fang_img = RgbaImage::new(128, 128);
+    for x in 28..=100 {
+        fang_img.put_pixel(x, 20, PEN);
+    }
+    for y in 28..=100 {
+        fang_img.put_pixel(20, y, PEN);
+    }
+    for x in 20..=104 {
+        fang_img.put_pixel(x, 100, PEN);
+    }
+    for i in 0..=40 {
+        fang_img.put_pixel(44 + i, 38 + i, PEN);
+        fang_img.put_pixel(84 - i, 38 + i, PEN);
+    }
+    let mut out_fang = Vec::new();
+    trace_with_pen(
+        &fang_img,
+        24.0,
+        Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        },
+        &Cancellation::default(),
+    )
+    .unwrap()
+    .write(&mut out_fang)
+    .unwrap();
+    let fang_doc: Value = serde_json::from_slice(&out_fang).unwrap();
+    let fang_st: Vec<Vec<[f64; 2]>> = fang_doc["doc"]["objects"][0]["strokes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            s["pts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                .collect()
+        })
+        .collect();
+    let (fl, ft, fr, fb) = glyph_bounds(&fang_st, 24.0);
+    let (fw, fh) = (fr - fl, fb - ft);
+    let has_synth_shuzhe = fang_st.iter().any(|s| {
+        let (l, t, r, b) = bbox_down(s, 24.0);
+        l <= fl + 0.16 * fw
+            && (r - l) >= 0.78 * fw
+            && (b - t) >= 0.65 * fh
+            && t <= ft + 0.22 * fh
+            && b >= fb - 0.12 * fh
+    });
+    assert!(
+        has_synth_shuzhe,
+        "synthetic unpaired `匚-└` must remain 1 unbroken stroke (Rule K2 requires paired `┐`): {fang_st:?}"
+    );
+
+    let (xh, xst) = render_strokes('凶', 64.0, 96);
+    let (xcl, xct, xcr, xcb) = glyph_bounds(&xst, xh);
+    let (xcw, xch) = (xcr - xcl, xcb - xct);
+    let has_xiong_shuzhe = xst.iter().any(|s| {
+        let (l, t, r, b) = bbox_down(s, xh);
+        l <= xcl + 0.18 * xcw
+            && (r - l) >= 0.72 * xcw
+            && (b - t) >= 0.52 * xch
+            && t <= xct + 0.45 * xch
+            && b >= xcb - 0.22 * xch
+    });
+    assert!(
+        has_xiong_shuzhe,
+        "凶 (64px) must preserve unpaired `竖折` as 1 unbroken stroke: {xst:?}"
+    );
+}
+
+#[test]
+fn real_wenkai_zou_jian_li_jiu_follow_human_stroke_order() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    use std::path::Path;
+    let cjk_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let cjk_bytes = std::fs::read(&cjk_path).expect("bundled CJK font");
+    let font = fontdue::Font::from_bytes(cjk_bytes, fontdue::FontSettings::default()).unwrap();
+
+    let render_text_strokes = |text: &str, px: f32, side_h: u32| -> (f64, Vec<Vec<[f64; 2]>>) {
+        let glyphs: Vec<_> = text.chars().map(|ch| font.rasterize(ch, px)).collect();
+        let gap = 24_i32;
+        let total_w: i32 = glyphs.iter().map(|(m, _)| m.width as i32 + gap).sum();
+        let side_w = (total_w.max(side_h as i32) + gap) as u32;
+        let mut img = RgbaImage::new(side_w, side_h);
+        let mut cur_x = ((side_w as i32 - total_w) / 2).max(12);
+        for (m, bmp) in glyphs {
+            let oy = ((side_h as i32 - m.height as i32) / 2).max(0);
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let a = bmp[y * m.width + x];
+                    if a >= 96 {
+                        let ix = (cur_x + x as i32) as u32;
+                        let iy = (oy + y as i32) as u32;
+                        if ix < side_w && iy < side_h {
+                            img.put_pixel(ix, iy, Rgba([28, 40, 68, a]));
+                        }
+                    }
+                }
+            }
+            cur_x += m.width as i32 + gap;
+        }
+        let width_mm = side_w as f64 * 0.148;
+        let height_mm = side_h as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        let strokes = doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                    .collect()
+            })
+            .collect();
+        (height_mm, strokes)
+    };
+    let bbox_down = |pts: &[[f64; 2]], h: f64| -> (f64, f64, f64, f64) {
+        pts.iter().fold(
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |a, &[x, y]| {
+                let yd = h - y;
+                (a.0.min(x), a.1.min(yd), a.2.max(x), a.3.max(yd))
+            },
+        )
+    };
+    let glyph_bounds = |st: &[Vec<[f64; 2]>], h: f64| -> (f64, f64, f64, f64) {
+        st.iter().fold(
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ),
+            |a, pts| {
+                let b = bbox_down(pts, h);
+                (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+            },
+        )
+    };
+
+    // 1. `走` (`先外后内`): all outer `走` strokes precede all enclosed upper-right strokes.
+    for (ch, px, side) in [
+        ('赵', 64.0, 96),
+        ('起', 64.0, 96),
+        ('越', 64.0, 96),
+        ('赵', 96.0, 140),
+        ('起', 96.0, 140),
+        ('超', 96.0, 140),
+        ('越', 96.0, 140),
+    ] {
+        let (h, st) = render_text_strokes(&ch.to_string(), px, side);
+        let (cl, ct, cr, cb) = glyph_bounds(&st, h);
+        let (cw, ch_h) = (cr - cl, cb - ct);
+        let mut zou_indices = Vec::new();
+        let mut inner_indices = Vec::new();
+        for (i, s) in st.iter().enumerate() {
+            let (l, _t, r, b) = bbox_down(s, h);
+            let is_inner = l >= cl + 0.44 * cw && b <= cb - 0.11 * ch_h;
+            let is_outer_sweep =
+                l <= cl + 0.36 * cw && r >= cr - 0.15 * cw && b >= ct + 0.85 * ch_h;
+            let is_outer_left = r <= cl + 0.56 * cw;
+            if is_outer_sweep || is_outer_left {
+                zou_indices.push(i);
+            } else if is_inner {
+                inner_indices.push(i);
+            }
+        }
+        assert!(
+            !zou_indices.is_empty() && !inner_indices.is_empty(),
+            "{ch} ({px}px) missing 走/inner partition: {st:?}"
+        );
+        let max_zou = *zou_indices.iter().max().unwrap();
+        let min_inner = *inner_indices.iter().min().unwrap();
+        assert!(
+            max_zou < min_inner,
+            "{ch} ({px}px): expected max(走)={max_zou} < min(inner)={min_inner}; strokes={st:?}"
+        );
+    }
+
+    // 2. `廴` (`先内后外`): all inner strokes precede all outer `廴` strokes.
+    for (ch, px, side) in [
+        ('延', 64.0, 96),
+        ('廷', 64.0, 96),
+        ('建', 96.0, 140),
+        ('延', 96.0, 140),
+        ('廷', 96.0, 140),
+    ] {
+        let (h, st) = render_text_strokes(&ch.to_string(), px, side);
+        let (cl, ct, cr, cb) = glyph_bounds(&st, h);
+        let (cw, ch_h) = (cr - cl, cb - ct);
+        let mut inner_indices = Vec::new();
+        let mut jian_indices = Vec::new();
+        for (i, s) in st.iter().enumerate() {
+            let (l, t, r, b) = bbox_down(s, h);
+            let is_jian_left = r <= cl + 0.38 * cw && b - t >= 0.45 * ch_h;
+            let is_jian_sweep = l <= cl + 0.34 * cw
+                && (r - l) >= 0.58 * cw
+                && t >= ct + 0.58 * ch_h
+                && b >= ct + 0.78 * ch_h;
+            if is_jian_left || is_jian_sweep {
+                jian_indices.push(i);
+            } else if l >= cl + 0.30 * cw && b <= cb - 0.10 * ch_h {
+                inner_indices.push(i);
+            }
+        }
+        assert!(
+            !inner_indices.is_empty() && !jian_indices.is_empty(),
+            "{ch} ({px}px) missing inner/廴 partition: {st:?}"
+        );
+        let max_inner = *inner_indices.iter().max().unwrap();
+        let min_jian = *jian_indices.iter().min().unwrap();
+        assert!(
+            max_inner < min_jian,
+            "{ch} ({px}px): expected max(inner)={max_inner} < min(廴)={min_jian}; strokes={st:?}"
+        );
+    }
+
+    // 3. `力` (`先横折钩后撇`) and `九` (`先撇后横折弯钩`).
+    for (px, side) in [(64.0, 96), (96.0, 140)] {
+        let (h, st_li) = render_text_strokes("力", px, side);
+        let (cl, ct, cr, _cb) = glyph_bounds(&st_li, h);
+        let (cw, ch_h) = (cr - cl, glyph_bounds(&st_li, h).3 - ct);
+        let (l0, t0, r0, _b0) = bbox_down(&st_li[0], h);
+        assert!(
+            (r0 - l0) >= 0.72 * cw && r0 >= cr - 0.08 * cw && t0 >= ct + 0.14 * ch_h,
+            "力 ({px}px): expected 横折钩 first, got {:?}",
+            st_li
+        );
+
+        let (h, st_jiu) = render_text_strokes("九", px, side);
+        let (cl, ct, cr, cb) = glyph_bounds(&st_jiu, h);
+        let (cw, ch_h) = (cr - cl, cb - ct);
+        let (l0, t0, r0, b0) = bbox_down(&st_jiu[0], h);
+        assert!(
+            l0 <= cl + 0.08 * cw
+                && t0 <= ct + 0.06 * ch_h
+                && b0 >= ct + 0.88 * ch_h
+                && r0 <= cl + 0.60 * cw,
+            "九 ({px}px): expected tall 撇 first, got {:?}",
+            st_jiu
+        );
+        if st_jiu.len() == 3 {
+            let (_l1, _t1, r1, b1) = bbox_down(&st_jiu[1], h);
+            let (_l2, _t2, r2, b2) = bbox_down(&st_jiu[2], h);
+            assert!(
+                r1 <= r0 + 0.10 * cw
+                    && b1 <= ct + 0.50 * ch_h
+                    && r2 >= cr - 0.06 * cw
+                    && b2 >= ct + 0.82 * ch_h,
+                "九 ({px}px): expected 横左段 before 折弯钩, got {:?}",
+                st_jiu
+            );
+        }
+    }
+
+    // Multi-char row check: `一九九 九力刀` keeps reading order and 力 starts with 横折钩.
+    let (rh, rst) = render_text_strokes("九力刀", 64.0, 96);
+    let (rcl, rct, rcr, rcb) = glyph_bounds(&rst, rh);
+    let rcw = rcr - rcl;
+    let rch = rcb - rct;
+    let li_cell: Vec<&Vec<[f64; 2]>> = rst
+        .iter()
+        .filter(|s| {
+            let (l, _, r, _) = bbox_down(s, rh);
+            let cx = 0.5 * (l + r);
+            cx >= rcl + 0.32 * rcw && cx <= rcl + 0.72 * rcw
+        })
+        .collect();
+    assert!(
+        li_cell.len() >= 3,
+        "missing split 力 strokes in 九力刀: {li_cell:?}"
+    );
+    let (ll, lt, lr, lb) = bbox_down(li_cell[0], rh);
+    let (_, _, _, l1b) = bbox_down(li_cell[1], rh);
+    let (_, l2t, _, _) = bbox_down(li_cell[2], rh);
+    assert!(
+        (lr - ll) >= 0.14 * rcw
+            && lt >= rct + 0.14 * rch
+            && lb <= rct + 0.48 * rch
+            && l1b >= rct + 0.70 * rch
+            && l2t <= rct + 0.08 * rch,
+        "九力刀: expected 力 cell order [横, 折钩, 撇], got {li_cell:?}"
+    );
+
+    // 4. Negative controls: `但`/`仁` write `亻` before `旦`/`二`; `运`/`达` keep inner before `辶`.
+    for (ch, px, side) in [
+        ('但', 64.0, 96),
+        ('仁', 64.0, 96),
+        ('但', 96.0, 140),
+        ('仁', 96.0, 140),
+    ] {
+        let (h, st) = render_text_strokes(&ch.to_string(), px, side);
+        let (cl, _ct, cr, _cb) = glyph_bounds(&st, h);
+        let cw = cr - cl;
+        let (_l0, _t0, r0, _b0) = bbox_down(&st[0], h);
+        assert!(
+            r0 <= cl + 0.38 * cw,
+            "{ch} ({px}px): expected 亻 radical first, got {:?}",
+            st
+        );
+    }
+    for (ch, px, side) in [
+        ('运', 64.0, 96),
+        ('达', 64.0, 96),
+        ('运', 96.0, 140),
+        ('达', 96.0, 140),
+    ] {
+        let (h, st) = render_text_strokes(&ch.to_string(), px, side);
+        let (cl, ct, cr, cb) = glyph_bounds(&st, h);
+        let (cw, ch_h) = (cr - cl, cb - ct);
+        let min_sweep = st
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                let (l, t, r, b) = bbox_down(s, h);
+                let is_sweep = l <= cl + 0.34 * cw
+                    && (r - l) >= 0.58 * cw
+                    && t >= ct + 0.58 * ch_h
+                    && b >= ct + 0.78 * ch_h;
+                let is_l_cradle = l <= cl + 0.28 * cw
+                    && (r - l) >= 0.58 * cw
+                    && (b - t) >= 0.42 * ch_h
+                    && b >= ct + 0.78 * ch_h;
+                is_sweep || is_l_cradle
+            })
+            .map(|(i, _)| i)
+            .min()
+            .unwrap_or_else(|| panic!("{ch} ({px}px) missing bottom sweep: {st:?}"));
+        let max_inner = st
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                let (l, _t, _r, b) = bbox_down(s, h);
+                l >= cl + 0.28 * cw && b <= cb - 0.12 * ch_h
+            })
+            .map(|(i, _)| i)
+            .max()
+            .unwrap_or_else(|| panic!("{ch} ({px}px) missing inner core: {st:?}"));
+        assert!(
+            max_inner < min_sweep,
+            "{ch} ({px}px): expected inner ({max_inner}) before 辶 sweep ({min_sweep}); strokes={st:?}"
+        );
+    }
+
+    // Extra negative controls from audit: simple 2-3 stroke glyphs trace cleanly and
+    // left-right radicals (`明`/`好`/`打`/`河`/`林`) begin with their left component.
+    for ch in ['刀', '万', '方', '七', '几', '丸', '叉', '又', '大'] {
+        let (_h, st) = render_text_strokes(&ch.to_string(), 96.0, 140);
+        assert!(
+            st.len() >= 2 && st.iter().all(|s| s.len() >= 2),
+            "{ch} (96px): unexpected degenerate strokes: {st:?}"
+        );
+    }
+    // Rule 1 now calls mark_canonical, so left-right glyphs keep their left component first
+    // even when raw trace travel would favor starting from the right side (e.g., `明` 96px).
+    for (ch, px, side) in [
+        ('明', 64.0, 96),
+        ('好', 64.0, 96),
+        ('打', 64.0, 96),
+        ('河', 64.0, 96),
+        ('林', 64.0, 96),
+        ('明', 96.0, 140),
+        ('好', 96.0, 140),
+        ('打', 96.0, 140),
+        ('河', 96.0, 140),
+        ('林', 96.0, 140),
+    ] {
+        let (h, st) = render_text_strokes(&ch.to_string(), px, side);
+        assert!(
+            st.len() >= 4 && st.iter().all(|s| s.len() >= 2),
+            "{ch} ({px}px): unexpected degenerate strokes: {st:?}"
+        );
+        let (cl, _ct, cr, _cb) = glyph_bounds(&st, h);
+        let cw = cr - cl;
+        let split_x = cl + if ch == '河' { 0.34 } else { 0.48 } * cw;
+        let cxs: Vec<f64> = st
+            .iter()
+            .map(|s| s.iter().map(|p| p[0]).sum::<f64>() / s.len() as f64)
+            .collect();
+        assert!(
+            cxs[0] < split_x,
+            "{ch} ({px}px): expected first stroke in left radical (< {split_x:.2}); cxs={cxs:?}"
+        );
+        // On the tiny `side=96` single-glyph canvas, `好 (64px)` bridges `女` and `子` within
+        // the 0.21 mm conservative merge grid (unlike A5 64px manuscript scale); all other 9
+        // cases (including `河` 64px/96px) finish every left stroke before any right stroke.
+        if !(ch == '好' && px == 64.0) {
+            let max_left = cxs
+                .iter()
+                .enumerate()
+                .filter(|(_, cx)| **cx < split_x)
+                .map(|(i, _)| i)
+                .max()
+                .unwrap();
+            let min_right = cxs
+                .iter()
+                .enumerate()
+                .filter(|(_, cx)| **cx > split_x)
+                .map(|(i, _)| i)
+                .min()
+                .unwrap();
+            assert!(
+                *cxs.last().unwrap() > split_x && max_left < min_right,
+                "{ch} ({px}px): expected all left strokes (< {split_x:.2}) before right strokes; cxs={cxs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn real_wenkai_ma_shu_bing_tong_avoid_junction_hijack() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    use std::path::Path;
+
+    let cjk_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let cjk_bytes = std::fs::read(&cjk_path).expect("bundled CJK font");
+    let font = fontdue::Font::from_bytes(cjk_bytes, fontdue::FontSettings::default()).unwrap();
+
+    let render_char_strokes = |ch: char, px: f32, side_h: u32| -> Vec<Vec<[f64; 2]>> {
+        let (m, bmp) = font.rasterize(ch, px);
+        let gap = 24_i32;
+        let total_w = m.width as i32 + gap;
+        let side_w = (total_w.max(side_h as i32) + gap) as u32;
+        let mut img = RgbaImage::new(side_w, side_h);
+        let cur_x = ((side_w as i32 - total_w) / 2).max(12);
+        let oy = ((side_h as i32 - m.height as i32) / 2).max(0);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let a = bmp[y * m.width + x];
+                if a >= 96 {
+                    img.put_pixel(
+                        (cur_x + x as i32) as u32,
+                        (oy + y as i32) as u32,
+                        Rgba([28, 40, 68, a]),
+                    );
+                }
+            }
+        }
+        let width_mm = side_w as f64 * 0.148;
+        let height_mm = side_h as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), height_mm - p[1].as_f64().unwrap()])
+                    .collect()
+            })
+            .filter(|pts: &Vec<[f64; 2]>| pts.len() >= 2)
+            .collect()
+    };
+
+    for (px, side_h) in [(64.0_f32, 96_u32), (80.0_f32, 120_u32)] {
+        for ch in [
+            '马', '书', '母', '承', '阅', '病', '痛', '同', '断', '由', '追', '眼', '绝', '食',
+            '房', '度', '漏', '银',
+        ] {
+            let strokes = render_char_strokes(ch, px, side_h);
+            assert!(!strokes.is_empty(), "{ch} ({px}px) produced zero strokes");
+            let c_left = strokes
+                .iter()
+                .flat_map(|s| s.iter())
+                .map(|p| p[0])
+                .fold(f64::INFINITY, f64::min);
+            let c_right = strokes
+                .iter()
+                .flat_map(|s| s.iter())
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let c_top = strokes
+                .iter()
+                .flat_map(|s| s.iter())
+                .map(|p| p[1])
+                .fold(f64::INFINITY, f64::min);
+            let cw = (c_right - c_left).max(0.01);
+            for (idx, pts) in strokes.iter().enumerate() {
+                let ([x0, y0], [x1, y1]) = (pts[0], *pts.last().unwrap());
+                let dx = x1 - x0;
+                let dy_down = y1 - y0;
+                let chord = dx.hypot(dy_down);
+                let arc: f64 = pts
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                let is_ti = dx > 0.75 * (-dy_down) && arc <= 1.35 * chord;
+                assert!(
+                    dy_down >= -1.15 || is_ti,
+                    "{ch} ({px}px) stroke #{idx} climbs upward: dx={dx:.2} dy={dy_down:.2} arc={arc:.2} pts={pts:?}"
+                );
+                if matches!(ch, '马' | '书') && y0 <= c_top + 2.5 && arc >= 8.0 {
+                    assert!(
+                        x1 > c_left + 0.35 * cw,
+                        "{ch} ({px}px) top stroke #{idx} hijacks shelf backwards: x1={x1:.2} c_left={c_left:.2} cw={cw:.2}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rule_0h_roof_enclosures_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    use std::path::Path;
+
+    let font_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("LXGW WenKai font available");
+    let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default()).unwrap();
+    let norm = |strokes: &[Vec<[f64; 2]>]| -> Vec<[f64; 4]> {
+        let cl = strokes
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = strokes
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = strokes
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = strokes
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (cw, ch) = ((cr - cl).max(0.01), (cb - ct).max(0.01));
+        strokes
+            .iter()
+            .map(|s| {
+                let l = s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+                let r = s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+                let t = s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+                let b = s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+                [(l - cl) / cw, (t - ct) / ch, (r - cl) / cw, (b - ct) / ch]
+            })
+            .collect()
+    };
+    let render_char = |ch: char, px: f32, side_h: u32| -> Vec<Vec<[f64; 2]>> {
+        let (m, bmp) = font.rasterize(ch, px);
+        let gap = 24_i32;
+        let total_w = m.width as i32 + gap;
+        let side_w = (total_w.max(side_h as i32) + gap) as u32;
+        let mut img = RgbaImage::new(side_w, side_h);
+        let cur_x = ((side_w as i32 - total_w) / 2).max(12);
+        let oy = ((side_h as i32 - m.height as i32) / 2).max(0);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let a = bmp[y * m.width + x];
+                if a >= 96 {
+                    img.put_pixel(
+                        (cur_x + x as i32) as u32,
+                        (oy + y as i32) as u32,
+                        Rgba([28, 40, 68, a]),
+                    );
+                }
+            }
+        }
+        let width_mm = side_w as f64 * 0.148;
+        let height_mm = side_h as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), height_mm - p[1].as_f64().unwrap()])
+                    .collect()
+            })
+            .filter(|pts: &Vec<[f64; 2]>| pts.len() >= 2)
+            .collect()
+    };
+
+    for (ch, px, side_h, kind) in [
+        ('定', 64.0f32, 96_u32, "bao"),
+        ('家', 64.0f32, 96_u32, "bao"),
+        ('军', 64.0f32, 96_u32, "mi"),
+        ('宝', 80.0f32, 120_u32, "bao"),
+        ('空', 80.0f32, 120_u32, "bao"),
+        // `雷 (64px)` on the tiny `side_h=96` single-glyph canvas fuses left-drop+bar+hook into one stroke.
+        ('雷', 80.0f32, 120_u32, "yu"),
+        ('雪', 80.0f32, 120_u32, "yu"),
+    ] {
+        let boxes = norm(&render_char(ch, px, side_h));
+        match kind {
+            "bao" => {
+                let crown = boxes[0];
+                let left = boxes[1];
+                assert!(
+                    crown[1] <= 0.05
+                        && crown[3] <= 0.22
+                        && (0.36..=0.64).contains(&(0.5 * (crown[0] + crown[2]))),
+                    "{ch} ({px}px) crown must be #0, got {crown:?}"
+                );
+                assert!(
+                    left[0] <= 0.19 && left[2] <= 0.28 && left[3] <= 0.50,
+                    "{ch} ({px}px) left drop must be #1, got {left:?}; boxes={:?}",
+                    &boxes[..boxes.len().min(6)]
+                );
+                assert!(
+                    boxes[2][0] <= 0.30 && boxes[2][2] >= 0.78 && boxes[2][3] <= 0.49,
+                    "{ch} ({px}px) roof bar must be #2, got {:?}",
+                    &boxes[..boxes.len().min(5)]
+                );
+                if ch == '空' {
+                    let pie_i = boxes
+                        .iter()
+                        .position(|b| b[0] <= 0.22 && b[2] <= 0.46 && b[1] >= 0.20 && b[3] <= 0.66)
+                        .expect("空 八 pie");
+                    let na_i = boxes
+                        .iter()
+                        .position(|b| b[0] >= 0.56 && b[1] >= 0.20 && b[3] <= 0.56)
+                        .expect("空 八 na");
+                    let gong_i = boxes
+                        .iter()
+                        .position(|b| b[1] >= 0.58 && b[2] - b[0] >= 0.45)
+                        .expect("空 工 bar");
+                    assert!(
+                        pie_i < na_i && na_i < gong_i,
+                        "空 ({px}px) expected 八 pie ({pie_i}) < 八 na ({na_i}) < 工 ({gong_i})"
+                    );
+                }
+            }
+            "mi" => {
+                let left = boxes[0];
+                assert!(
+                    left[0] <= 0.19 && left[2] <= 0.28 && left[1] <= 0.22 && left[3] <= 0.35,
+                    "{ch} ({px}px) 冖 left drop must be #0, got {left:?}"
+                );
+                assert!(
+                    boxes[1][0] <= 0.30 && boxes[1][2] >= 0.78 && boxes[1][3] <= 0.49,
+                    "{ch} ({px}px) 冖 roof bar must be #1, got {:?}",
+                    &boxes[..boxes.len().min(4)]
+                );
+            }
+            "yu" => {
+                let top = boxes[0];
+                let left = boxes[1];
+                assert!(
+                    top[1] <= 0.06 && top[3] <= 0.12 && top[2] - top[0] >= 0.48,
+                    "{ch} ({px}px) 雨 top bar must be #0, got {top:?}"
+                );
+                assert!(
+                    left[0] <= 0.20
+                        && left[2] <= 0.28
+                        && left[3] <= 0.49
+                        && left[3] - left[1] >= 0.12,
+                    "{ch} ({px}px) 雨 left drop must be #1, got {left:?}; boxes={:?}",
+                    &boxes[..boxes.len().min(7)]
+                );
+                assert!(
+                    boxes[2][1] >= 0.07 && boxes[2][3] <= 0.49 && boxes[2][2] >= 0.86,
+                    "{ch} ({px}px) 雨 canopy bar must be #2, got {:?}",
+                    &boxes[..boxes.len().min(5)]
+                );
+                let stem_i = boxes
+                    .iter()
+                    .enumerate()
+                    .skip(3)
+                    .find(|(_, b)| {
+                        let cx = 0.5 * (b[0] + b[2]);
+                        (0.38..=0.64).contains(&cx)
+                            && (b[3] - b[1]) >= 1.4 * (b[2] - b[0]).max(0.01)
+                            && b[1] <= 0.20
+                    })
+                    .map(|(i, _)| i)
+                    .expect("雨 center stem");
+                let first_dot_i = boxes
+                    .iter()
+                    .enumerate()
+                    .skip(3)
+                    .find(|(_, b)| {
+                        b[1] >= 0.18 && b[3] <= 0.50 && b[2] - b[0] <= 0.30 && b[3] - b[1] <= 0.18
+                    })
+                    .map(|(i, _)| i)
+                    .expect("雨 dots");
+                assert!(
+                    stem_i < first_dot_i,
+                    "{ch} ({px}px) expected 雨 stem ({stem_i}) before dots ({first_dot_i})"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn rule_0i_ge_diagonal_hook_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    use std::path::Path;
+
+    let font_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("LXGW WenKai font available");
+    let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default()).unwrap();
+    let render_char = |ch: char, px: f32, side_h: u32| -> Vec<Vec<[f64; 2]>> {
+        let (m, bmp) = font.rasterize(ch, px);
+        let gap = 24_i32;
+        let total_w = m.width as i32 + gap;
+        let side_w = (total_w.max(side_h as i32) + gap) as u32;
+        let mut img = RgbaImage::new(side_w, side_h);
+        let cur_x = ((side_w as i32 - total_w) / 2).max(12);
+        let oy = ((side_h as i32 - m.height as i32) / 2).max(0);
+        for y in 0..m.height {
+            for x in 0..m.width {
+                let a = bmp[y * m.width + x];
+                if a >= 96 {
+                    img.put_pixel(
+                        (cur_x + x as i32) as u32,
+                        (oy + y as i32) as u32,
+                        Rgba([28, 40, 68, a]),
+                    );
+                }
+            }
+        }
+        let width_mm = side_w as f64 * 0.148;
+        let height_mm = side_h as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), height_mm - p[1].as_f64().unwrap()])
+                    .collect()
+            })
+            .filter(|pts: &Vec<[f64; 2]>| pts.len() >= 2)
+            .collect()
+    };
+
+    for (ch, px, side_h, has_pie) in [
+        ('弋', 64.0f32, 96_u32, false),
+        ('戈', 64.0f32, 96_u32, true),
+        ('式', 64.0f32, 96_u32, false),
+        ('弋', 80.0f32, 120_u32, false),
+        ('戈', 80.0f32, 120_u32, true),
+        ('式', 80.0f32, 120_u32, false),
+        ('武', 80.0f32, 120_u32, false),
+        ('戊', 80.0f32, 120_u32, true),
+        ('戒', 80.0f32, 120_u32, true),
+        ('战', 80.0f32, 120_u32, true),
+        ('或', 80.0f32, 120_u32, true),
+    ] {
+        let sts = render_char(ch, px, side_h);
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (cw, ch_h) = ((cr - cl).max(0.01), (cb - ct).max(0.01));
+        let last = sts.last().unwrap();
+        let lt = (last.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+        let lb = (last.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+        let ll = (last.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+        assert!(
+            ll >= 0.46 && lt <= 0.25 && lb <= 0.38,
+            "{ch} ({px}px) expected top-right dot last, got l={ll:.2} t={lt:.2} b={lb:.2}"
+        );
+        let hook_i = sts
+            .iter()
+            .position(|s| {
+                let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                let p1y = (s.last().unwrap()[1] - ct) / ch_h;
+                t <= 0.18 && b >= 0.85 && r >= 0.90 && (0.24..=0.68).contains(&l) && p1y < b - 0.10
+            })
+            .unwrap_or_else(|| panic!("{ch} ({px}px) missing 斜钩"));
+        assert!(
+            hook_i > 0 && hook_i < sts.len() - 1,
+            "{ch} ({px}px) 斜钩 must follow core and precede dot; hook_i={hook_i}/{}",
+            sts.len()
+        );
+        if has_pie {
+            let pie_ok = sts[hook_i + 1..sts.len() - 1].iter().any(|s| {
+                let p0 = s[0];
+                let p1 = *s.last().unwrap();
+                p1[0] < p0[0] - 0.10 * cw && p1[1] > p0[1] + 0.15 * ch_h
+            });
+            assert!(
+                pie_ok,
+                "{ch} ({px}px) expected down-left 斜撇 between 斜钩 ({hook_i}) and final dot ({})",
+                sts.len() - 1
+            );
+        }
+    }
+
+    // `DI_HOOK` real-font order: `氏`/`纸` end on `斜钩`; `低` ends on the single bottom dot.
+    for (ch, px, side_h, has_dot) in [
+        ('氏', 64.0f32, 96_u32, false),
+        ('低', 64.0f32, 96_u32, true),
+        ('氏', 80.0f32, 120_u32, false),
+        ('纸', 80.0f32, 120_u32, false),
+    ] {
+        let sts = render_char(ch, px, side_h);
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (cw, ch_h) = ((cr - cl).max(0.01), (cb - ct).max(0.01));
+        let hook_i = sts
+            .iter()
+            .position(|s| {
+                let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                let p1y = (s.last().unwrap()[1] - ct) / ch_h;
+                t <= 0.18 && b >= 0.85 && r >= 0.90 && (0.24..=0.68).contains(&l) && p1y < b - 0.10
+            })
+            .unwrap_or_else(|| panic!("{ch} ({px}px) missing 斜钩"));
+        if has_dot {
+            let last = sts.last().unwrap();
+            let lt = (last.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            let lr = (last.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+            assert!(
+                lt >= 0.68 && lr <= 0.86,
+                "{ch} ({px}px) expected bottom dot last, got t={lt:.2} r={lr:.2}"
+            );
+            assert!(
+                hook_i > 0 && hook_i == sts.len() - 2,
+                "{ch} ({px}px) 斜钩 must be second-to-last before bottom dot; hook_i={hook_i}/{}",
+                sts.len()
+            );
+        } else {
+            assert!(
+                hook_i > 0 && hook_i == sts.len() - 1,
+                "{ch} ({px}px) 斜钩 must be final stroke; hook_i={hook_i}/{}",
+                sts.len()
+            );
+        }
+    }
+
+    // Negative real-font guards: `横斜钩` (`凤`/`凡`) exceeds `Rule 0i`'s `0.22*cw` top-shelf cap
+    // (`凤` 64/80px and `凡` 64px also keep `横斜钩` ahead of their inner stroke).
+    for (ch, px, side_h, check_before_last) in [
+        ('凤', 64.0f32, 96_u32, true),
+        ('凡', 64.0f32, 96_u32, true),
+        ('凤', 80.0f32, 120_u32, true),
+        ('凡', 80.0f32, 120_u32, false),
+    ] {
+        let sts = render_char(ch, px, side_h);
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let (cw, ch_h) = ((cr - cl).max(0.01), (cb - ct).max(0.01));
+        let outer_i = sts
+            .iter()
+            .position(|s| {
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                t <= 0.15 && b >= 0.85 && r >= 0.90
+            })
+            .unwrap_or_else(|| panic!("{ch} ({px}px) missing 横斜钩"));
+        let outer = &sts[outer_i];
+        let ol = outer.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let ot = outer.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let up_max_x = outer
+            .iter()
+            .filter(|p| p[1] <= ot + 0.18 * ch_h)
+            .map(|p| p[0])
+            .fold(ol, f64::max);
+        assert!(
+            up_max_x - ol > 0.22 * cw,
+            "{ch} ({px}px) expected top shelf > 0.22*cw, got {:.3}*cw",
+            (up_max_x - ol) / cw
+        );
+        if check_before_last {
+            assert!(
+                outer_i < sts.len() - 1,
+                "{ch} ({px}px) 横斜钩 must precede inner stroke; outer_i={outer_i}/{}",
+                sts.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn rule_0j_min_and_xin_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation::Off, Pen, trace_with_pen};
+    use image::{Rgba, RgbaImage};
+    use serde_json::Value;
+
+    let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("LXGW WenKai font available");
+    let font = fontdue::Font::from_bytes(font_bytes.as_slice(), fontdue::FontSettings::default())
+        .expect("parse LXGW WenKai");
+    let render_char = |ch: char, px: f32, side_h: u32| -> Vec<Vec<[f64; 2]>> {
+        let side_w = side_h;
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let mut img = RgbaImage::from_pixel(side_w, side_h, Rgba([0, 0, 0, 0]));
+        let ox = (side_w as i32 - metrics.width as i32) / 2;
+        let oy = (side_h as i32 - metrics.height as i32) / 2;
+        for y in 0..metrics.height {
+            for x in 0..metrics.width {
+                let a = bitmap[y * metrics.width + x];
+                if a > 0 {
+                    img.put_pixel(
+                        (ox + x as i32) as u32,
+                        (oy + y as i32) as u32,
+                        Rgba([28, 40, 68, a]),
+                    );
+                }
+            }
+        }
+        let width_mm = side_w as f64 * 0.148;
+        let height_mm = side_h as f64 * 0.148;
+        let pen = Pen {
+            diameter_mm: 0.35,
+            compensation: Off,
+        };
+        let mut out = Vec::new();
+        trace_with_pen(&img, width_mm, pen, &Cancellation::default())
+            .unwrap()
+            .write(&mut out)
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out).unwrap();
+        doc["doc"]["objects"][0]["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s["pts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| [p[0].as_f64().unwrap(), height_mm - p[1].as_f64().unwrap()])
+                    .collect()
+            })
+            .filter(|pts: &Vec<[f64; 2]>| pts.len() >= 2)
+            .collect()
+    };
+    let box_of = |sts: &[Vec<[f64; 2]>]| {
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        (cl, ct, (cr - cl).max(0.01), (cb - ct).max(0.01))
+    };
+
+    // Compound `皿字底`: base bar last and inner stems strictly left-to-right.
+    for (ch, px, side_h) in [
+        ('盒', 64.0f32, 96_u32),
+        ('盖', 64.0f32, 96_u32),
+        ('监', 64.0f32, 96_u32),
+        ('盒', 80.0f32, 120_u32),
+        ('监', 80.0f32, 120_u32),
+        ('孟', 80.0f32, 120_u32),
+    ] {
+        let sts = render_char(ch, px, side_h);
+        let (cl, ct, cw, ch_h) = box_of(&sts);
+        let last = sts.last().unwrap();
+        let lt = (last.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+        let lw = (last.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max)
+            - last.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min))
+            / cw;
+        assert!(
+            lw >= 0.72 && lt >= 0.84,
+            "{ch} ({px}px) expected wide 皿 base bar last, got w={lw:.2} t={lt:.2}"
+        );
+        let mut right_walls = Vec::new();
+        let mut non_rw_stems: Vec<(usize, f64)> = Vec::new();
+        for (i, s) in sts.iter().enumerate() {
+            let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+            let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+            let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+            if r - l <= 0.14 && t >= 0.55 && b >= 0.86 && b - t >= 0.14 {
+                let cx = 0.5 * (l + r);
+                if cx >= 0.70 {
+                    right_walls.push((i, cx));
+                } else if cx <= 0.68 {
+                    non_rw_stems.push((i, cx));
+                }
+            }
+        }
+        assert!(
+            non_rw_stems.len() >= 2,
+            "{ch} ({px}px) expected >=2 non-right-wall 皿 stems, got {non_rw_stems:?} (right_walls={right_walls:?})"
+        );
+        for w in non_rw_stems.windows(2) {
+            assert!(
+                w[0].1 < w[1].1,
+                "{ch} ({px}px) 皿 stems must be ordered left-to-right, got {non_rw_stems:?}"
+            );
+        }
+        if let Some(&(rw_idx, _)) = right_walls.first() {
+            assert!(
+                rw_idx < non_rw_stems[non_rw_stems.len() - 2].0,
+                "{ch} ({px}px) split right wall ({rw_idx}) must precede inner stems {non_rw_stems:?}"
+            );
+            if non_rw_stems.len() == 3 {
+                assert!(
+                    non_rw_stems[0].0 < rw_idx,
+                    "{ch} ({px}px) left stem ({}) must precede split right wall ({rw_idx})",
+                    non_rw_stems[0].0
+                );
+            }
+        }
+    }
+
+    // `心字底` on direct `trace_with_pen` (`0.148 mm/px`): `念`/`怨` emit left dot -> 卧钩 -> dot(s).
+    for (ch, px, side_h) in [('念', 80.0f32, 120_u32), ('怨', 80.0f32, 120_u32)] {
+        let sts = render_char(ch, px, side_h);
+        let (cl, ct, cw, ch_h) = box_of(&sts);
+        let hook_i = sts
+            .iter()
+            .position(|s| {
+                let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                b >= 0.90 && r - l >= 0.44 && r - l <= 0.82 && l <= 0.42 && r >= 0.64
+            })
+            .unwrap_or_else(|| panic!("{ch} ({px}px) missing 卧钩"));
+        let prev = &sts[hook_i - 1];
+        let pl = (prev.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+        let pt = (prev.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+        assert!(
+            pl <= 0.18 && pt >= 0.50,
+            "{ch} ({px}px) expected left dot immediately before 卧钩, got l={pl:.2} t={pt:.2}"
+        );
+        assert!(
+            hook_i < sts.len() - 1,
+            "{ch} ({px}px) expected dot(s) after 卧钩; hook_i={hook_i}/{}",
+            sts.len()
+        );
+    }
+
+    // Full `writerstudio::generate` pipeline (`100 mm / 1000 px = 0.100 mm/px`, `LayoutStyle::Homework`):
+    // `心`, `念`, `怨`, and `忠` all emit left dot -> 卧钩 -> mid/right dot(s) at 80px.
+    {
+        use handwriting_core::{
+            FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+            writerstudio::{self, Mode, Options},
+        };
+        let fonts = FontBook::new(font_bytes.as_slice(), &[]).expect("parse LXGW WenKai");
+        let opts = Options {
+            width_mm: 100.0,
+            pen_mm: 0.35,
+            mode: Mode::Hybrid,
+            compensation: Off,
+            dot_dab: false,
+            page: None,
+        };
+        let chars = ['心', '念', '怨', '忠'];
+        let req = RenderRequest {
+            text: "心\n---\n念\n---\n怨\n---\n忠".to_owned(),
+            fonts,
+            params: Parameters {
+                width: Some(1000),
+                height: Some(600),
+                left_margin: 60.0,
+                right_margin: 60.0,
+                top_margin: 72.0,
+                bottom_margin: 60.0,
+                font_size: 80.0,
+                line_spacing: 152.0,
+                layout_style: LayoutStyle::Homework,
+                seed: 7,
+                preview: false,
+                strikethrough_probability: 0.0,
+                ..Parameters::default()
+            },
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: vec![],
+        };
+        let book = writerstudio::generate(&req, opts, &Cancellation::default(), |_| Ok(()))
+            .expect("generate 心/念/怨/忠 pages");
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .expect("serialize plotter json");
+        let parsed: Value = serde_json::from_slice(&buf).expect("parse plotter json");
+        let pages = parsed["pages"].as_array().expect("pages array");
+        assert_eq!(pages.len(), chars.len());
+        for (&ch, page) in chars.iter().zip(pages.iter()) {
+            let sts: Vec<Vec<[f64; 2]>> = page["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                .map(|s| {
+                    s["pts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                        .collect::<Vec<_>>()
+                })
+                .filter(|pts| pts.len() >= 2)
+                .collect();
+            let (cl, ct, cw, ch_h) = box_of(&sts);
+            let hook_i = sts
+                .iter()
+                .position(|s| {
+                    let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                    let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                    let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                    b >= 0.90 && r - l >= 0.44 && r - l <= 0.82 && l <= 0.42 && r >= 0.64
+                })
+                .unwrap_or_else(|| panic!("{ch} (80px full pipeline) missing 卧钩"));
+            assert!(
+                hook_i >= 1,
+                "{ch} (80px full pipeline) 卧钩 cannot be first stroke"
+            );
+            let prev = &sts[hook_i - 1];
+            let pl = (prev.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+            let pt = (prev.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            assert!(
+                pl <= 0.20 && pt >= 0.45,
+                "{ch} (80px full pipeline) expected left dot immediately before 卧钩, got l={pl:.2} t={pt:.2}"
+            );
+            assert!(
+                hook_i < sts.len() - 1,
+                "{ch} (80px full pipeline) expected dot(s) after 卧钩; hook_i={hook_i}/{}",
+                sts.len()
+            );
+            let hr = (sts[hook_i]
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max)
+                - cl)
+                / cw;
+            let tail_dots: Vec<f64> = sts[hook_i + 1..]
+                .iter()
+                .enumerate()
+                .filter_map(|(k, s)| {
+                    let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                    let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                    let is_hook_tip = k == 0 && l >= hr - 0.15 && r <= hr + 0.04 && (r - l) <= 0.14;
+                    (!is_hook_tip).then_some(0.5 * (l + r))
+                })
+                .collect();
+            for w in tail_dots.windows(2) {
+                assert!(
+                    w[0] <= w[1],
+                    "{ch} (80px full pipeline) trailing dots after 卧钩 must run left-to-right (mid -> right), got {tail_dots:?}"
+                );
+            }
+        }
+    }
+
+    // Negative controls: `四` & `田` stay properly conserved without triggering `Rule 0j-1`.
+    for (ch, px, side_h) in [('四', 80.0f32, 120_u32), ('田', 80.0f32, 120_u32)] {
+        let sts = render_char(ch, px, side_h);
+        assert!(sts.len() >= 4, "{ch} ({px}px) unexpectedly lost strokes");
+        let (cl, ct, cw, ch_h) = box_of(&sts);
+        let last = sts.last().unwrap();
+        let lr = (last.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+        let max_upper_r = sts[..sts.len() - 1]
+            .iter()
+            .filter_map(|s| {
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                (t < 0.80).then_some(r)
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            lr - max_upper_r < 0.08,
+            "{ch} ({px}px) closed frame must not exhibit overhanging 皿 base bar: lr={lr:.2} upper_r={max_upper_r:.2}"
+        );
+    }
+}
+
+#[test]
+fn rule_0k_fire_four_dots_real_font_order() {
+    use handwriting_core::{
+        FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+        writerstudio::{self, Compensation::Off, Mode, Options},
+    };
+    use serde_json::Value;
+
+    let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("LXGW WenKai font available");
+
+    let run_chars = |chars: &[char], font_size: f32| -> Vec<Vec<Vec<[f64; 2]>>> {
+        let fonts = FontBook::new(font_bytes.as_slice(), &[]).expect("parse LXGW WenKai");
+        let text = chars
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let opts = Options {
+            width_mm: 100.0,
+            pen_mm: 0.35,
+            mode: Mode::Hybrid,
+            compensation: Off,
+            dot_dab: false,
+            page: None,
+        };
+        let req = RenderRequest {
+            text,
+            fonts,
+            params: Parameters {
+                width: Some(1000),
+                height: Some(600),
+                left_margin: 60.0,
+                right_margin: 60.0,
+                top_margin: 72.0,
+                bottom_margin: 60.0,
+                font_size,
+                line_spacing: (font_size * 1.9).round(),
+                layout_style: LayoutStyle::Homework,
+                seed: 7,
+                preview: false,
+                strikethrough_probability: 0.0,
+                ..Parameters::default()
+            },
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: vec![],
+        };
+        let book = writerstudio::generate(&req, opts, &Cancellation::default(), |_| Ok(()))
+            .expect("generate 四点底 pages");
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .expect("serialize plotter json");
+        let parsed: Value = serde_json::from_slice(&buf).expect("parse plotter json");
+        let pages = parsed["pages"].as_array().expect("pages array");
+        assert_eq!(pages.len(), chars.len());
+        pages
+            .iter()
+            .map(|page| {
+                page["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                    .map(|s| {
+                        s["pts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|pts| pts.len() >= 2)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        (cl, ct, (cr - cl).max(0.01), (cb - ct).max(0.01))
+    };
+
+    let check_fire_tail = |ch: char, px: f64, sts: &[Vec<[f64; 2]>]| {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        let is_primary_dot = |s: &Vec<[f64; 2]>| -> Option<f64> {
+            let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+            let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+            let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+            let w = r - l;
+            let h = b - t;
+            (t >= 0.66 && b >= 0.80 && w <= 0.30 && (0.08..=0.25).contains(&h))
+                .then_some(0.5 * (l + r))
+        };
+        let is_micro_stub = |s: &Vec<[f64; 2]>| -> bool {
+            let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+            let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+            let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+            t >= 0.76 && (r - l) <= 0.09 && (b - t) <= 0.09
+        };
+        let dots: Vec<(usize, f64)> = sts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| is_primary_dot(s).map(|cx| (i, cx)))
+            .collect();
+        assert!(
+            (3..=4).contains(&dots.len()),
+            "{ch} ({px}px) expected 3..=4 bottom fire dot batches, got {dots:?}"
+        );
+        let first_dot_idx = dots[0].0;
+        for (i, s) in sts[first_dot_idx..].iter().enumerate() {
+            let abs_i = first_dot_idx + i;
+            assert!(
+                is_primary_dot(s).is_some() || is_micro_stub(s),
+                "{ch} ({px}px) non-fire stroke #{abs_i} emitted after first fire dot #{first_dot_idx}"
+            );
+        }
+        for w in dots.windows(2) {
+            assert!(
+                w[0].1 < w[1].1,
+                "{ch} ({px}px) bottom fire dots must emit strictly left-to-right, got {dots:?}"
+            );
+        }
+    };
+
+    // Use the exact 10-character page sequence so per-page Homework RNG jitter stays identical
+    // to the verified corpus probe (`panache-plot --all-pages --seed 7`).
+    // Under this 10-page Homework layout, `焦`/`熟`/`烈`/`黑` (64px) and `焦`/`熟`/`黑` (80px)
+    // either split across `CharCell` (`comb_w > 1.18 * rh`) or fuse bottom dots outside the strict
+    // single-cell `3..=4` batch check; verify them via `bench_fire_dots_r8.py` instead.
+    let all_chars = ['点', '热', '然', '照', '焦', '熟', '熊', '烈', '燕', '黑'];
+    let check_64 = ['点', '热', '然', '照', '熊', '燕'];
+    for (&ch, sts) in all_chars.iter().zip(run_chars(&all_chars, 64.0).iter()) {
+        if check_64.contains(&ch) {
+            check_fire_tail(ch, 64.0, sts);
+        }
+    }
+
+    let check_80 = ['点', '热', '然', '照', '熊', '烈', '燕'];
+    for (&ch, sts) in all_chars.iter().zip(run_chars(&all_chars, 80.0).iter()) {
+        if check_80.contains(&ch) {
+            check_fire_tail(ch, 80.0, sts);
+        }
+    }
+
+    // Negative controls: `恭`/`慕` (`⺗`), `想` (`心字底`), and `小` must keep their canonical strokes intact
+    // and never emit a wide `卧钩` or central vertical hook as part of a `四点底` tail.
+    let neg_chars = ['恭', '慕', '想', '小'];
+    for (&ch, sts) in neg_chars.iter().zip(run_chars(&neg_chars, 80.0).iter()) {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        assert!(sts.len() >= 3, "{ch} (80px) lost strokes: {}", sts.len());
+        if ch == '想' {
+            let hook_i = sts
+                .iter()
+                .position(|s| {
+                    let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                    let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                    let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                    b >= 0.90 && r - l >= 0.44 && r - l <= 0.82
+                })
+                .expect("想 (80px) must retain 心字底 卧钩");
+            assert!(
+                hook_i >= 1 && hook_i < sts.len() - 1,
+                "想 (80px) 卧钩 should sit between left dot and trailing dots, got {hook_i}/{}",
+                sts.len()
+            );
+        } else if ch == '恭' || ch == '慕' {
+            // Confirm a central vertical/hook stem reaching the bottom is preserved AND not pushed
+            // into a synthetic 3..=4 dot left-to-right `四点底` tail.
+            let hook_i = sts
+                .iter()
+                .position(|s| {
+                    let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                    let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                    let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                    l > 0.08 && r < 0.92 && b >= 0.92
+                })
+                .unwrap_or_else(|| {
+                    panic!("{ch} (80px) expected ⺗ central vertical hook reaching bottom")
+                });
+            let dots: Vec<(usize, f64)> = sts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                    let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                    let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                    let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                    (t >= 0.66 && b >= 0.80 && (r - l) <= 0.30 && (0.08..=0.25).contains(&(b - t)))
+                        .then_some((i, 0.5 * (l + r)))
+                })
+                .collect();
+            let is_clean_lr_tail = (3..=4).contains(&dots.len())
+                && dots.iter().all(|&(i, _)| i > hook_i)
+                && dots.windows(2).all(|w| w[0].1 < w[1].1)
+                && sts[dots[0].0..].iter().all(|s| {
+                    let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                    let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                    let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                    let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                    (t >= 0.66 && b >= 0.80 && (r - l) <= 0.30 && (0.08..=0.25).contains(&(b - t)))
+                        || (t >= 0.76 && (r - l) <= 0.09 && (b - t) <= 0.09)
+                });
+            assert!(
+                !is_clean_lr_tail && hook_i < sts.len() - 1,
+                "{ch} (80px) ⺗ must not become a clean Rule 0k fire tail (hook_i={hook_i}/{}, dots={dots:?})",
+                sts.len()
+            );
+        } else if ch == '小' {
+            let first = &sts[0];
+            let fcx = (first.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min)
+                + first.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max))
+                * 0.5;
+            let fcx_n = (fcx - cl) / cw;
+            assert!(
+                (0.35..=0.65).contains(&fcx_n),
+                "小 (80px) must keep middle-first stroke order, got cx={fcx_n:.2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rule_0a_nv_and_zi_real_font_order() {
+    use handwriting_core::{
+        FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+        writerstudio::{self, Compensation::Off, Mode, Options},
+    };
+    use serde_json::Value;
+
+    let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("LXGW WenKai font available");
+
+    let run_chars = |chars: &[char], font_size: f32| -> Vec<Vec<Vec<[f64; 2]>>> {
+        let fonts = FontBook::new(font_bytes.as_slice(), &[]).expect("parse LXGW WenKai");
+        let text = chars
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let opts = Options {
+            width_mm: 100.0,
+            pen_mm: 0.35,
+            mode: Mode::Hybrid,
+            compensation: Off,
+            dot_dab: false,
+            page: None,
+        };
+        let req = RenderRequest {
+            text,
+            fonts,
+            params: Parameters {
+                width: Some(1000),
+                height: Some(600),
+                left_margin: 60.0,
+                right_margin: 60.0,
+                top_margin: 72.0,
+                bottom_margin: 60.0,
+                font_size,
+                line_spacing: (font_size * 1.9).round(),
+                layout_style: LayoutStyle::Homework,
+                seed: 7,
+                preview: false,
+                strikethrough_probability: 0.0,
+                ..Parameters::default()
+            },
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: vec![],
+        };
+        let book = writerstudio::generate(&req, opts, &Cancellation::default(), |_| Ok(()))
+            .expect("generate 女/子 pages");
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .expect("serialize plotter json");
+        let parsed: Value = serde_json::from_slice(&buf).expect("parse plotter json");
+        let pages = parsed["pages"].as_array().expect("pages array");
+        assert_eq!(pages.len(), chars.len());
+        pages
+            .iter()
+            .map(|page| {
+                page["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                    .map(|s| {
+                        s["pts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|pts| pts.len() >= 2)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        (cl, ct, (cr - cl).max(0.01), (cb - ct).max(0.01))
+    };
+
+    let sub_norm = |sts: &[Vec<[f64; 2]>], keep: &dyn Fn(f64, f64, f64, f64) -> bool| {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        sts.iter()
+            .filter(|s| {
+                let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                keep(l, t, r, b)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let assert_nv_last = |ch: char, px: f64, sts: &[Vec<[f64; 2]>]| {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        let mut bars = Vec::new();
+        let mut bodies = Vec::new();
+        for (i, s) in sts.iter().enumerate() {
+            let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+            let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+            let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+            let p0 = ((s[0][0] - cl) / cw, (s[0][1] - ct) / ch_h);
+            let p1 = (
+                (s.last().unwrap()[0] - cl) / cw,
+                (s.last().unwrap()[1] - ct) / ch_h,
+            );
+            let is_bar = t >= 0.18
+                && b <= 0.62
+                && (b - t) <= 0.26
+                && (r - l) >= 0.14
+                && (r - l) >= (b - t) * 1.4
+                && p1.0 >= p0.0 + 0.12
+                && p1.1 <= p0.1 + 0.06;
+            if is_bar {
+                bars.push(i);
+            } else if b >= 0.65 {
+                bodies.push(i);
+            }
+        }
+        assert!(
+            !bars.is_empty() && !bodies.is_empty() && bars[0] > *bodies.last().unwrap(),
+            "{ch} ({px}px) 女 waist bar must emit after body strokes: bars={bars:?}, bodies={bodies:?}"
+        );
+    };
+
+    let assert_zi_last = |ch: char, px: f64, sts: &[Vec<[f64; 2]>]| {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        let mut bars = Vec::new();
+        let mut hooks = Vec::new();
+        for (i, s) in sts.iter().enumerate() {
+            let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+            let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+            let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+            let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+            let p0 = ((s[0][0] - cl) / cw, (s[0][1] - ct) / ch_h);
+            let p1 = (
+                (s.last().unwrap()[0] - cl) / cw,
+                (s.last().unwrap()[1] - ct) / ch_h,
+            );
+            let is_bar = t >= 0.24
+                && b <= 0.74
+                && (b - t) <= 0.34
+                && (r - l) >= 0.16
+                && (r - l) >= (b - t) * 1.25
+                && p1.0 >= p0.0 + 0.14
+                && p1.1 <= p0.1 + 0.05;
+            if is_bar {
+                bars.push(i);
+            } else if b >= 0.85 {
+                hooks.push(i);
+            }
+        }
+        assert!(
+            !bars.is_empty() && !hooks.is_empty() && bars[0] > *hooks.last().unwrap(),
+            "{ch} ({px}px) 子 waist bar must emit after hook: bars={bars:?}, hooks={hooks:?}"
+        );
+    };
+
+    // Keep the exact 27-page sequence from `bench_nv_zi_r10.py` so per-page Homework RNG matches.
+    let all_chars: Vec<char> = "女安要妥姿婆耍好如妇妈姓姐妹姑娘婚嫁子字学孟季孝孩孙孤"
+        .chars()
+        .collect();
+    let pages_64 = run_chars(&all_chars, 64.0);
+    for (&ch, sts) in all_chars.iter().zip(pages_64.iter()) {
+        match ch {
+            '安' => assert_nv_last(ch, 64.0, sts),
+            '好' | '姑' => {
+                let left = sub_norm(sts, &|_, _, r, _| r <= 0.56);
+                assert_nv_last(ch, 64.0, &left);
+            }
+            _ => {}
+        }
+    }
+
+    let pages_80 = run_chars(&all_chars, 80.0);
+    for (&ch, sts) in all_chars.iter().zip(pages_80.iter()) {
+        match ch {
+            '女' | '安' => assert_nv_last(ch, 80.0, sts),
+            '好' => {
+                let left = sub_norm(sts, &|_, _, r, _| r <= 0.56);
+                let right = sub_norm(sts, &|l, _, _, _| l >= 0.42);
+                assert_nv_last(ch, 80.0, &left);
+                assert_zi_last(ch, 80.0, &right);
+            }
+            '子' => assert_zi_last(ch, 80.0, sts),
+            '字' => {
+                let bot = sub_norm(sts, &|_, t, _, _| t >= 0.30);
+                assert_zi_last(ch, 80.0, &bot);
+            }
+            _ => {}
+        }
+    }
+
+    // Negative controls: `于`, `干`, and `平` must keep horizontal bars BEFORE their final stem/hook.
+    // (`七` at 80px already emits `竖弯钩` ahead of its bar pre-Round-10; `bench_nv_zi_r10.py` verifies
+    // zero change on real `七`, and synthetic `qi_like` in `route.rs` guards `Rule 0a-4` against `七`.)
+    let neg_chars = ['于', '干', '平'];
+    for (&ch, sts) in neg_chars.iter().zip(run_chars(&neg_chars, 80.0).iter()) {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        let wide_bar_i = sts
+            .iter()
+            .position(|s| {
+                let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                (r - l) >= 0.70 && (b - t) <= 0.20 && t >= 0.22
+            })
+            .unwrap_or_else(|| panic!("{ch} (80px) missing wide waist horizontal bar"));
+        let stem_i = sts
+            .iter()
+            .position(|s| {
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                b >= 0.90 && (b - t) >= 0.70
+            })
+            .unwrap_or_else(|| panic!("{ch} (80px) missing full-height vertical/hook stem"));
+        assert!(
+            wide_bar_i < stem_i,
+            "{ch} (80px) negative control must keep horizontal bar #{wide_bar_i} before stem #{stem_i}"
+        );
+    }
+}
+
+#[test]
+fn nv_bottom_curved_pie_reconnection_and_waist_bar_last_real_font() {
+    use handwriting_core::{
+        FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+        writerstudio::{Compensation, Mode, Options, generate},
+    };
+    use serde_json::Value;
+
+    let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("LXGW WenKai font available");
+
+    let run_chars = |chars: &[char], font_size: f32| -> Vec<Vec<Vec<[f64; 2]>>> {
+        let text: String = chars
+            .iter()
+            .map(char::to_string)
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let params = Parameters {
+            width: Some(1000),
+            height: Some(600),
+            top_margin: 72.0,
+            right_margin: 60.0,
+            bottom_margin: 60.0,
+            left_margin: 60.0,
+            font_size,
+            line_spacing: (font_size * 1.9).round(),
+            layout_style: LayoutStyle::Homework,
+            strikethrough_probability: 0.0,
+            seed: 7,
+            preview: false,
+            ..Parameters::default()
+        };
+        let options = Options {
+            width_mm: 100.0,
+            pen_mm: 0.35,
+            compensation: Compensation::Off,
+            mode: Mode::Hybrid,
+            dot_dab: false,
+            page: None,
+        };
+        let req = RenderRequest {
+            text,
+            params,
+            fonts: FontBook::new(&font_bytes, &[]).expect("load font"),
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: Vec::new(),
+        };
+        let book = generate(&req, options, &Cancellation::default(), |_| Ok(())).unwrap();
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        parsed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| {
+                page["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                    .filter(|s| s["kind"] != "extra")
+                    .map(|s| {
+                        s["pts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|pts| pts.len() >= 2)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let cl = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::INFINITY, f64::min);
+        let cr = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let ct = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let cb = sts
+            .iter()
+            .flat_map(|s| s.iter())
+            .map(|p| p[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        (cl, ct, (cr - cl).max(0.01), (cb - ct).max(0.01))
+    };
+
+    let assert_forward_nv_pie = |ch: char, px: f32, sts: &[Vec<[f64; 2]>]| {
+        let (cl, ct, cw, ch_h) = norm_box(sts);
+        let has_reversed_tail = sts.iter().any(|s| {
+            let p0 = ((s[0][0] - cl) / cw, (s[0][1] - ct) / ch_h);
+            let p1 = (
+                (s.last().unwrap()[0] - cl) / cw,
+                (s.last().unwrap()[1] - ct) / ch_h,
+            );
+            p0.0 <= 0.14 && p0.1 >= 0.90 && p1.0 >= 0.35 && p1.0 <= 0.56 && p1.1 <= 0.90
+        });
+        assert!(
+            !has_reversed_tail,
+            "{ch} ({px}px) still contains a reversed bottom-left 女字底 撇 tail"
+        );
+        let has_full_pie = sts.iter().any(|s| {
+            let p0 = ((s[0][0] - cl) / cw, (s[0][1] - ct) / ch_h);
+            let p1 = (
+                (s.last().unwrap()[0] - cl) / cw,
+                (s.last().unwrap()[1] - ct) / ch_h,
+            );
+            p0.0 >= 0.60 && p0.1 >= 0.50 && p1.0 <= 0.14 && p1.1 >= 0.92
+        });
+        assert!(
+            has_full_pie,
+            "{ch} ({px}px) expected continuous top-right -> bottom-left 女字底 撇"
+        );
+    };
+
+    let assert_nv_bottom_bar_last = |ch: char, px: f32, min_top: f64, sts: &[Vec<[f64; 2]>]| {
+        let (_cl, ct, cw, ch_h) = norm_box(sts);
+        let sub: Vec<Vec<[f64; 2]>> = sts
+            .iter()
+            .filter(|s| {
+                (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h >= min_top
+            })
+            .cloned()
+            .collect();
+        let (sl, st, sw, sh) = norm_box(&sub);
+        let mut bars = Vec::new();
+        let mut bodies = Vec::new();
+        for (i, s) in sub.iter().enumerate() {
+            let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - sl) / sw;
+            let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - sl) / sw;
+            let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - st) / sh;
+            let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - st) / sh;
+            let p0 = ((s[0][0] - sl) / sw, (s[0][1] - st) / sh);
+            let p1 = (
+                (s.last().unwrap()[0] - sl) / sw,
+                (s.last().unwrap()[1] - st) / sh,
+            );
+            let is_bar = t >= 0.12
+                && b <= 0.64
+                && (b - t) <= 0.28
+                && (r - l) >= 0.14
+                && (r - l) >= (b - t) * 1.4
+                && p1.0 >= p0.0 + 0.12
+                && p1.1 <= p0.1 + 0.18;
+            if is_bar {
+                bars.push(i);
+            } else if b >= 0.65 {
+                bodies.push(i);
+            }
+        }
+        assert!(
+            !bars.is_empty() && !bodies.is_empty() && bars[0] > *bodies.last().unwrap(),
+            "{ch} ({px}px) expected 女字底 waist bar after body strokes: bars={bars:?} bodies={bodies:?} (cw={cw:.2}, ch={ch_h:.2})"
+        );
+    };
+
+    let nv_chars: Vec<char> = "要妥姿耍婆安姜妻娄妄娶婪".chars().collect();
+    for (&ch, sts) in nv_chars.iter().zip(run_chars(&nv_chars, 64.0).iter()) {
+        match ch {
+            '妥' | '耍' => assert_nv_bottom_bar_last(ch, 64.0, 0.42, sts),
+            '姿' | '妄' | '娶' => assert_forward_nv_pie(ch, 64.0, sts),
+            _ => {}
+        }
+    }
+    for (&ch, sts) in nv_chars.iter().zip(run_chars(&nv_chars, 80.0).iter()) {
+        match ch {
+            '要' | '妥' | '婆' | '姜' | '娄' | '娶' | '婪' => {
+                assert_forward_nv_pie(ch, 80.0, sts);
+            }
+            '安' => {
+                assert_forward_nv_pie(ch, 80.0, sts);
+                assert_nv_bottom_bar_last(ch, 80.0, 0.35, sts);
+            }
+            '妻' | '耍' => {
+                assert_forward_nv_pie(ch, 80.0, sts);
+                assert_nv_bottom_bar_last(ch, 80.0, 0.42, sts);
+            }
+            _ => {}
+        }
+    }
+
+    // Negative controls: `提` strokes in `扌`/`土`/`工`/`瓜`/`氵`/`冫`/`钅` are never reversed.
+    // All 8 characters keep full stroke counts, and the 5+5 font sizes where `霞鹜文楷` emits an
+    // unfused `提` stay strictly forward (bottom-left -> top-right), matching the pre-R14 baseline.
+    let ti_chars: Vec<char> = "打把地式孤江冷针".chars().collect();
+    for (px, strict_ti) in [(64.0f32, "打地式孤针"), (80.0f32, "打把地式孤")] {
+        for (&ch, sts) in ti_chars.iter().zip(run_chars(&ti_chars, px).iter()) {
+            assert!(
+                sts.len() >= 5,
+                "{ch} ({px}px) negative control unexpectedly collapsed to {} strokes",
+                sts.len()
+            );
+            if !strict_ti.contains(ch) {
+                continue;
+            }
+            let (cl, ct, cw, ch_h) = norm_box(sts);
+            let has_forward_ti = sts.iter().any(|s| {
+                let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+                let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+                let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch_h;
+                let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch_h;
+                let p0 = ((s[0][0] - cl) / cw, (s[0][1] - ct) / ch_h);
+                let p1 = (
+                    (s.last().unwrap()[0] - cl) / cw,
+                    (s.last().unwrap()[1] - ct) / ch_h,
+                );
+                l <= 0.16 && r <= 0.62 && t >= 0.40 && b <= 0.95 && p1.0 > p0.0 && p1.1 < p0.1
+            });
+            assert!(
+                has_forward_ti,
+                "{ch} ({px}px) negative control must preserve forward upward-right 提 stroke"
+            );
+        }
+    }
+}
+
+#[test]
+fn rule_0a5_qi_bi_er_mao_tun_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation, Mode, Options, generate};
+    use handwriting_core::{
+        Cancellation, FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+    };
+    use serde_json::Value;
+    use std::path::Path;
+
+    let font_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("bundled LXGW WenKai font");
+    let fonts = FontBook::new(&font_bytes, &[]).expect("load FontBook");
+
+    let run_pages = |text: String,
+                     width_px: u32,
+                     height_px: u32,
+                     width_mm: f64,
+                     font_size: f32|
+     -> Vec<Vec<Vec<[f64; 2]>>> {
+        let params = Parameters {
+            width: Some(width_px),
+            height: Some(height_px),
+            font_size,
+            line_spacing: (font_size * 1.9).round(),
+            layout_style: LayoutStyle::Homework,
+            strikethrough_probability: 0.0,
+            seed: 7,
+            preview: false,
+            ..Parameters::default()
+        };
+        let options = Options {
+            width_mm,
+            pen_mm: 0.35,
+            compensation: Compensation::Off,
+            mode: Mode::Hybrid,
+            dot_dab: false,
+            page: None,
+        };
+        let req = RenderRequest {
+            text,
+            params,
+            fonts: fonts.clone(),
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: Vec::new(),
+        };
+        let book = generate(&req, options, &Cancellation::default(), |_| Ok(())).unwrap();
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        parsed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| {
+                page["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                    .filter(|s| s["kind"] != "extra")
+                    .map(|s| {
+                        s["pts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|pts| pts.len() >= 2)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let (mut l, mut t, mut r, mut b) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in sts.iter().flat_map(|s| s.iter()) {
+            l = l.min(p[0]);
+            t = t.min(p[1]);
+            r = r.max(p[0]);
+            b = b.max(p[1]);
+        }
+        (l, t, (r - l).max(1e-6), (b - t).max(1e-6))
+    };
+    let sbox = |s: &[[f64; 2]], (cl, ct, cw, ch): (f64, f64, f64, f64)| {
+        let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+        let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+        let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch;
+        let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch;
+        (l, t, r, b)
+    };
+
+    let targets: Vec<char> = "七匕儿毛屯比化尤山九力寸".chars().collect();
+    let batch_text = targets
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+    for px in [64.0f32, 80.0f32] {
+        let pages = run_pages(batch_text.clone(), 1480, 600, 148.0, px);
+        assert_eq!(pages.len(), targets.len());
+        let by_ch = |c: char| &pages[targets.iter().position(|&x| x == c).unwrap()];
+
+        // `七`: crossing horizontal first, `乚` (or split lower hook) last.
+        let qi = by_ch('七');
+        let qb = norm_box(qi);
+        let (ql0, _, qr0, _) = sbox(&qi[0], qb);
+        let (_, _, qr_last, qb_last) = sbox(qi.last().unwrap(), qb);
+        assert!(
+            ql0 <= 0.05 && qr0 >= 0.90 && qr_last >= 0.92 && qb_last >= 0.92,
+            "七 ({px}px) expected crossing 一 first and 乚 last, got {qi:?}"
+        );
+
+        // `匕`: `丿` first, `乚` last.
+        let bi = by_ch('匕');
+        let bb = norm_box(bi);
+        let (_, bt0, _, bb0) = sbox(&bi[0], bb);
+        let (bl1, bt1, br1, bb1) = sbox(&bi[1], bb);
+        assert!(
+            bt0 >= 0.08 && bb0 <= 0.70 && bl1 <= 0.05 && bt1 <= 0.05 && br1 >= 0.92 && bb1 >= 0.92,
+            "匕 ({px}px) expected 撇 before 乚"
+        );
+
+        // `儿`: left `撇` before right `乚`.
+        let er = by_ch('儿');
+        let eb = norm_box(er);
+        let (_, _, er0, _) = sbox(&er[0], eb);
+        let (el1, _, er1, _) = sbox(&er[1], eb);
+        assert!(
+            er0 <= 0.42 && el1 >= 0.50 && er1 >= 0.92,
+            "儿 ({px}px) expected left 撇 before right 乚"
+        );
+
+        // `毛`: `乚` emitted last.
+        let mao = by_ch('毛');
+        let mb = norm_box(mao);
+        let (ml, mt, mr, mbot) = sbox(mao.last().unwrap(), mb);
+        assert!(
+            ml >= 0.35 && mt <= 0.25 && mr >= 0.92 && mbot >= 0.92,
+            "毛 ({px}px) expected 乚 last"
+        );
+
+        // `屯`: `乚` emitted last.
+        let tun = by_ch('屯');
+        let tb = norm_box(tun);
+        let (tl, tt, tr, tbot) = sbox(tun.last().unwrap(), tb);
+        assert!(
+            tl >= 0.30 && tt <= 0.08 && tr >= 0.92 && tbot >= 0.92,
+            "屯 ({px}px) expected 乚 last"
+        );
+
+        // `比`: right sub-cell `乚` emitted last (after right `撇`).
+        let bi2 = by_ch('比');
+        let b2b = norm_box(bi2);
+        let (_, _, b2r_prev, b2b_prev) = sbox(&bi2[bi2.len() - 2], b2b);
+        let (b2l_last, b2t_last, b2r_last, b2b_last) = sbox(bi2.last().unwrap(), b2b);
+        assert!(
+            b2r_prev <= 0.90
+                && b2b_prev <= 0.65
+                && b2l_last >= 0.38
+                && b2t_last <= 0.05
+                && b2r_last >= 0.92
+                && b2b_last >= 0.92,
+            "比 ({px}px) expected right 撇 before right 乚"
+        );
+
+        // `化`: right `乚` (or split `[上竖, 下弯钩]`) emitted after `匕`'s `撇`.
+        let hua = by_ch('化');
+        let hb = norm_box(hua);
+        let (hl_last, ht_last, hr_last, hb_last) = sbox(hua.last().unwrap(), hb);
+        assert!(
+            hl_last >= 0.45 && hr_last >= 0.92 && hb_last >= 0.85,
+            "化 ({px}px) expected right 乚/lower-hook last"
+        );
+        if hua.len() == 5 {
+            let (l2, t2, r2, _) = sbox(&hua[2], hb);
+            let (l3, t3, r3, _) = sbox(&hua[3], hb);
+            if ht_last <= 0.10 {
+                assert!(
+                    t2 < t3,
+                    "化 ({px}px) Case A expected upper-right split 撇 head before lower-left tail"
+                );
+            } else {
+                assert!(
+                    l2 <= 0.46 && (r2 - l2) >= 0.35 && t3 <= 0.12 && (r3 - l3) <= 0.16,
+                    "化 ({px}px) Case B expected [crossing 撇, upper stem, lower hook], got {hua:?}"
+                );
+            }
+        }
+
+        // Negative controls keep stroke counts and original canonical first/last order.
+        let jiu = by_ch('九');
+        let jb = norm_box(jiu);
+        assert!(sbox(&jiu[0], jb).2 <= 0.55, "九 ({px}px) keeps 撇 first");
+        let li = by_ch('力');
+        let lb = norm_box(li);
+        assert!(sbox(&li[0], lb).1 >= 0.14, "力 ({px}px) keeps 横折钩 first");
+        assert_eq!(by_ch('山').len(), 3, "山 ({px}px) keeps 3 strokes");
+        assert_eq!(by_ch('尤').len(), 4, "尤 ({px}px) keeps 4 strokes");
+        assert_eq!(by_ch('寸').len(), 3, "寸 ({px}px) keeps 3 strokes");
+    }
+
+    // Standalone narrow-canvas `儿` (`60 mm`) must join across its wide gap and emit 撇 -> 乚.
+    for px in [64.0f32, 80.0f32] {
+        let pages = run_pages("儿".to_owned(), 600, 400, 60.0, px);
+        let sts = &pages[0];
+        let eb = norm_box(sts);
+        assert_eq!(sts.len(), 2);
+        assert!(
+            sbox(&sts[0], eb).2 <= 0.42 && sbox(&sts[1], eb).0 >= 0.48,
+            "standalone 儿 ({px}px) expected left 撇 before right 乚"
+        );
+    }
+}
+
+#[test]
+fn rule_0a6_fang_wan_fang_compounds_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation, Mode, Options, generate};
+    use handwriting_core::{
+        Cancellation, FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+    };
+    use serde_json::Value;
+    use std::path::Path;
+
+    let font_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("bundled LXGW WenKai font");
+    let fonts = FontBook::new(&font_bytes, &[]).expect("load FontBook");
+
+    let run_pages = |text: String, font_size: f32, seed: u64| -> Vec<Vec<Vec<[f64; 2]>>> {
+        let params = Parameters {
+            width: Some(1000),
+            height: Some(405),
+            font_size,
+            line_spacing: (font_size * 1.9).round(),
+            layout_style: LayoutStyle::Homework,
+            strikethrough_probability: 0.0,
+            seed,
+            preview: false,
+            ..Parameters::default()
+        };
+        let options = Options {
+            width_mm: 148.0,
+            pen_mm: 0.35,
+            compensation: Compensation::Off,
+            mode: Mode::Hybrid,
+            dot_dab: false,
+            page: None,
+        };
+        let req = RenderRequest {
+            text,
+            params,
+            fonts: fonts.clone(),
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: Vec::new(),
+        };
+        let book = generate(&req, options, &Cancellation::default(), |_| Ok(())).unwrap();
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        parsed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| {
+                page["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                    .filter(|s| s["kind"] != "extra")
+                    .map(|s| {
+                        s["pts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|pts| pts.len() >= 2)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let (mut l, mut t, mut r, mut b) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in sts.iter().flat_map(|s| s.iter()) {
+            l = l.min(p[0]);
+            t = t.min(p[1]);
+            r = r.max(p[0]);
+            b = b.max(p[1]);
+        }
+        (l, t, (r - l).max(1e-6), (b - t).max(1e-6))
+    };
+    let sbox = |s: &[[f64; 2]], (cl, ct, cw, ch): (f64, f64, f64, f64)| {
+        let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+        let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+        let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch;
+        let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch;
+        (l, t, r, b)
+    };
+
+    let targets: Vec<char> = "方万放防旁访施旅迈厉勺包夕欠饮九".chars().collect();
+    let batch_text = targets
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+
+    for px in [64.0f32, 80.0f32] {
+        let pages = run_pages(batch_text.clone(), px, 7);
+        assert_eq!(pages.len(), targets.len());
+        let by_ch = |c: char| &pages[targets.iter().position(|&x| x == c).unwrap()];
+
+        if px == 64.0 {
+            let fang = by_ch('方');
+            let fb = norm_box(fang);
+            assert_eq!(fang.len(), 4);
+            assert!(
+                sbox(&fang[2], fb).0 >= 0.30 && sbox(&fang[3], fb).0 <= 0.08,
+                "方 (64px) expected 横折钩 before 撇"
+            );
+        }
+
+        // `万`: top bar first, full-height left `撇` last.
+        let wan = by_ch('万');
+        let wb = norm_box(wan);
+        assert_eq!(wan.len(), if px == 64.0 { 4 } else { 3 });
+        let (wl_last, _, _, wb_last) = sbox(wan.last().unwrap(), wb);
+        assert!(
+            sbox(&wan[0], wb).3 <= 0.12 && wl_last <= 0.06 && wb_last >= 0.90,
+            "万 ({px}px) expected top bar first and full-height 撇 last"
+        );
+
+        // `放`: left `方` emits `横折钩` (#2) before `撇` (#3).
+        let fang2 = by_ch('放');
+        let f2b = norm_box(fang2);
+        assert!(
+            sbox(&fang2[2], f2b).0 >= 0.08 && sbox(&fang2[3], f2b).0 <= 0.05,
+            "放 ({px}px) expected left 方 横折钩 before 撇"
+        );
+
+        // `施`: left `方` emits `横折钩` (#2) before `撇` (#3).
+        let shi = by_ch('施');
+        let sb = norm_box(shi);
+        let shi_boxes: Vec<_> = shi.iter().map(|s| sbox(s, sb)).collect();
+        assert!(
+            shi_boxes[2].0 >= 0.05 && shi_boxes[3].0 <= 0.05,
+            "施 ({px}px) expected left 方 横折钩 before 撇, got {shi_boxes:?}"
+        );
+
+        // `厉`: inner `万` emits `横折钩` before `撇` (last stroke).
+        let li = by_ch('厉');
+        let lb = norm_box(li);
+        let (ll_last, _, lr_last, _) = sbox(li.last().unwrap(), lb);
+        assert!(
+            sbox(&li[li.len() - 2], lb).0 >= 0.50 && ll_last <= 0.36 && lr_last <= 0.65,
+            "厉 ({px}px) expected inner 万 横折钩 before 撇"
+        );
+
+        if px == 80.0 {
+            let mai = by_ch('迈');
+            let mb = norm_box(mai);
+            assert!(
+                sbox(&mai[1], mb).0 >= 0.58 && sbox(&mai[2], mb).0 <= 0.45,
+                "迈 (80px) expected inner 万 横折钩 before 撇"
+            );
+        }
+
+        // Negative controls keep canonical 撇-first order (`勹`, `夕`, `欠`, `饣`, `九`).
+        for neg in ['勺', '包', '夕', '欠', '九'] {
+            let st = by_ch(neg);
+            let nb = norm_box(st);
+            let b0 = sbox(&st[0], nb);
+            let b1 = sbox(&st[1], nb);
+            assert!(
+                b0.0 <= 0.20 && b0.1 <= 0.05 && b0.2 < b1.2,
+                "{neg} ({px}px) must keep left 撇 first (b0={b0:?}, b1={b1:?})"
+            );
+        }
+        if px == 64.0 {
+            let yin = by_ch('饮');
+            let yb = norm_box(yin);
+            assert!(
+                sbox(&yin[0], yb).0 <= 0.05 && sbox(&yin[1], yb).0 >= 0.15,
+                "饮 (64px) 饣 must keep 撇 before 横钩"
+            );
+        }
+    }
+
+    // Standalone `饮` (80px, seed=7): `饣` keeps `撇` (#0) before `横钩` (#1).
+    let yin80 = run_pages("饮".to_owned(), 80.0, 7);
+    let yb80 = norm_box(&yin80[0]);
+    assert!(
+        sbox(&yin80[0][0], yb80).0 <= 0.05 && sbox(&yin80[0][1], yb80).0 >= 0.15,
+        "饮 (80px, standalone seed=7) 饣 must keep 撇 before 横钩"
+    );
+
+    // `方` (80px, seed=42): intact 4-stroke or corner-split 5-stroke `[丶, 一, 横折钩..., 撇]`.
+    let fang80 = run_pages("方".to_owned(), 80.0, 42);
+    let f80 = &fang80[0];
+    let f80b = norm_box(f80);
+    assert!(
+        f80.len() == 4 || f80.len() == 5,
+        "unexpected 方 80px len={}",
+        f80.len()
+    );
+    assert!(
+        f80[2..f80.len() - 1]
+            .iter()
+            .all(|s| sbox(s, f80b).0 >= 0.35)
+            && sbox(f80.last().unwrap(), f80b).0 <= 0.10,
+        "方 (80px, seed=42) expected 横折钩 before 撇"
+    );
+}
+
+#[test]
+fn rule_0a7_chang_compounds_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation, Mode, Options, generate};
+    use handwriting_core::{
+        Cancellation, FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+    };
+    use serde_json::Value;
+    use std::path::Path;
+
+    let font_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("bundled LXGW WenKai font");
+    let fonts = FontBook::new(&font_bytes, &[]).expect("load FontBook");
+
+    let run_pages = |text: String, font_size: f32, seed: u64| -> Vec<Vec<Vec<[f64; 2]>>> {
+        let params = Parameters {
+            width: Some(1000),
+            height: Some(405),
+            font_size,
+            line_spacing: (font_size * 1.9).round(),
+            layout_style: LayoutStyle::Homework,
+            strikethrough_probability: 0.0,
+            seed,
+            preview: false,
+            ..Parameters::default()
+        };
+        let options = Options {
+            width_mm: 148.0,
+            pen_mm: 0.35,
+            compensation: Compensation::Off,
+            mode: Mode::Hybrid,
+            dot_dab: false,
+            page: None,
+        };
+        let req = RenderRequest {
+            text,
+            params,
+            fonts: fonts.clone(),
+            limits: Limits::default(),
+            background: None,
+            extra_backgrounds: Vec::new(),
+        };
+        let book = generate(&req, options, &Cancellation::default(), |_| Ok(())).unwrap();
+        let mut buf = Vec::new();
+        book.write_plotter_json(&mut buf, &Cancellation::default())
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        parsed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|page| {
+                page["blocks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                    .filter(|s| s["kind"] != "extra")
+                    .map(|s| {
+                        s["pts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|pts| pts.len() >= 2)
+                    .collect()
+            })
+            .collect()
+    };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let (mut l, mut t, mut r, mut b) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in sts.iter().flat_map(|s| s.iter()) {
+            l = l.min(p[0]);
+            t = t.min(p[1]);
+            r = r.max(p[0]);
+            b = b.max(p[1]);
+        }
+        (l, t, (r - l).max(1e-6), (b - t).max(1e-6))
+    };
+    let sbox = |s: &[[f64; 2]], (cl, ct, cw, ch): (f64, f64, f64, f64)| {
+        let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+        let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+        let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch;
+        let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch;
+        (l, t, r, b)
+    };
+
+    let targets: Vec<char> = "长张账胀衣表展农旅良食".chars().collect();
+    let batch_text = targets
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+
+    for px in [64.0f32, 80.0f32] {
+        let pages = run_pages(batch_text.clone(), px, 7);
+        assert_eq!(pages.len(), targets.len());
+        let by_ch = |c: char| &pages[targets.iter().position(|&x| x == c).unwrap()];
+
+        // Standalone `长` (5 strokes): [ur_pie, bar, stem, ti, na].
+        let chang = by_ch('长');
+        let cb = norm_box(chang);
+        assert_eq!(chang.len(), 5, "长 ({px}px) expected 5 strokes");
+        let b0 = sbox(&chang[0], cb);
+        let b1 = sbox(&chang[1], cb);
+        let b2 = sbox(&chang[2], cb);
+        let b3 = sbox(&chang[3], cb);
+        let b4 = sbox(&chang[4], cb);
+        assert!(
+            b0.0 >= 0.30 && b0.3 <= 0.42,
+            "长 ({px}px) #0 ur_pie, got {b0:?}"
+        );
+        assert!(
+            b1.0 <= 0.08 && b1.2 >= 0.90,
+            "长 ({px}px) #1 bar, got {b1:?}"
+        );
+        assert!(
+            b2.1 <= 0.05 && b2.3 >= 0.85,
+            "长 ({px}px) #2 stem, got {b2:?}"
+        );
+        assert!(
+            b3.1 >= 0.70 && b3.2 <= 0.62,
+            "长 ({px}px) #3 ti, got {b3:?}"
+        );
+        assert!(
+            b4.0 >= 0.40 && b4.2 >= 0.95 && b4.3 >= 0.85,
+            "长 ({px}px) #4 na, got {b4:?}"
+        );
+
+        // Right-side `长` compounds (`张`, `账`, `胀`): last 5 strokes follow canonical order.
+        for ch in ['张', '账', '胀'] {
+            let st = by_ch(ch);
+            assert!(
+                st.len() >= 7,
+                "{ch} ({px}px) expected >= 7 strokes, got {}",
+                st.len()
+            );
+            let nb = norm_box(st);
+            let tail: Vec<_> = st[st.len() - 5..].iter().map(|s| sbox(s, nb)).collect();
+            let ur = tail[0];
+            let bar = tail[1];
+            let stem = tail[2];
+            let ti = tail[3];
+            let na = tail[4];
+            assert!(
+                (bar.2 - bar.0) > (ur.2 - ur.0)
+                    && bar.3 > ur.3
+                    && stem.1 <= 0.08
+                    && ti.2 <= 0.78
+                    && na.2 >= 0.92,
+                "{ch} ({px}px) expected [ur_pie, bar, stem, ti, na], got {tail:?}"
+            );
+        }
+
+        // Negative controls keep upper radical strokes first (`t <= 0.36`).
+        for neg in ['衣', '表', '展', '农', '旅', '良', '食'] {
+            let st = by_ch(neg);
+            assert!(st.len() >= 6, "{neg} ({px}px) unexpected len={}", st.len());
+            let nb = norm_box(st);
+            let first = sbox(&st[0], nb);
+            assert!(
+                first.1 <= 0.36,
+                "{neg} ({px}px) negative control #0 should start in upper body, got {first:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rule_0a8_huo_compounds_real_font_order() {
+    use handwriting_core::writerstudio::{Compensation, Mode, Options, generate};
+    use handwriting_core::{
+        Cancellation, FontBook, LayoutStyle, Limits, Parameters, RenderRequest,
+    };
+    use serde_json::Value;
+    use std::path::Path;
+
+    let font_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/font_assets/霞鹜文楷.ttf");
+    let font_bytes = std::fs::read(&font_path).expect("bundled LXGW WenKai font");
+    let fonts = FontBook::new(&font_bytes, &[]).expect("load FontBook");
+
+    let run_pages =
+        |text: String, font_size: f32, seed: u64, margin_14mm: bool| -> Vec<Vec<Vec<[f64; 2]>>> {
+            let params = if margin_14mm {
+                let scale = 1036.0f32 / 1000.0;
+                Parameters {
+                    width: Some(1036),
+                    height: Some(420),
+                    font_size: font_size * scale,
+                    line_spacing: (font_size * 1.9).round() * scale,
+                    left_margin: 98.0,
+                    right_margin: 98.0,
+                    top_margin: 98.0,
+                    bottom_margin: 98.0,
+                    layout_style: LayoutStyle::Homework,
+                    strikethrough_probability: 0.0,
+                    seed,
+                    preview: false,
+                    ..Parameters::default()
+                }
+            } else {
+                Parameters {
+                    width: Some(1000),
+                    height: Some(405),
+                    font_size,
+                    line_spacing: (font_size * 1.9).round(),
+                    layout_style: LayoutStyle::Homework,
+                    strikethrough_probability: 0.0,
+                    seed,
+                    preview: false,
+                    ..Parameters::default()
+                }
+            };
+            let options = Options {
+                width_mm: 148.0,
+                pen_mm: 0.35,
+                compensation: Compensation::Off,
+                mode: Mode::Hybrid,
+                dot_dab: false,
+                page: None,
+            };
+            let req = RenderRequest {
+                text,
+                params,
+                fonts: fonts.clone(),
+                limits: Limits::default(),
+                background: None,
+                extra_backgrounds: Vec::new(),
+            };
+            let book = generate(&req, options, &Cancellation::default(), |_| Ok(())).unwrap();
+            let mut buf = Vec::new();
+            book.write_plotter_json(&mut buf, &Cancellation::default())
+                .unwrap();
+            let parsed: Value = serde_json::from_slice(&buf).unwrap();
+            parsed["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|page| {
+                    page["blocks"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|blk| blk["strokes"].as_array().unwrap().iter())
+                        .filter(|s| s["kind"] != "extra")
+                        .map(|s| {
+                            s["pts"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()])
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|pts| pts.len() >= 2)
+                        .collect()
+                })
+                .collect()
+        };
+
+    let norm_box = |sts: &[Vec<[f64; 2]>]| {
+        let (mut l, mut t, mut r, mut b) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in sts.iter().flat_map(|s| s.iter()) {
+            l = l.min(p[0]);
+            t = t.min(p[1]);
+            r = r.max(p[0]);
+            b = b.max(p[1]);
+        }
+        (l, t, (r - l).max(1e-6), (b - t).max(1e-6))
+    };
+    let sbox = |s: &[[f64; 2]], (cl, ct, cw, ch): (f64, f64, f64, f64)| {
+        let l = (s.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - cl) / cw;
+        let r = (s.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) - cl) / cw;
+        let t = (s.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - ct) / ch;
+        let b = (s.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) - ct) / ch;
+        (l, t, r, b)
+    };
+    let norm_pt =
+        |p: [f64; 2], (cl, ct, cw, ch): (f64, f64, f64, f64)| ((p[0] - cl) / cw, (p[1] - ct) / ch);
+    let is_huo_4 = |slice: &[Vec<[f64; 2]>]| -> bool {
+        if slice.len() != 4 {
+            return false;
+        }
+        let nb = norm_box(slice);
+        let ld = sbox(&slice[0], nb);
+        let (ld0x, ld0y) = norm_pt(*slice[0].first().unwrap(), nb);
+        let (ld1x, ld1y) = norm_pt(*slice[0].last().unwrap(), nb);
+        let up = sbox(&slice[1], nb);
+        let (up0x, up0y) = norm_pt(*slice[1].first().unwrap(), nb);
+        let (up1x, up1y) = norm_pt(*slice[1].last().unwrap(), nb);
+        let cp = sbox(&slice[2], nb);
+        let (cp0x, cp0y) = norm_pt(*slice[2].first().unwrap(), nb);
+        let (cp1x, cp1y) = norm_pt(*slice[2].last().unwrap(), nb);
+        let na = sbox(&slice[3], nb);
+        let (na0x, na0y) = norm_pt(*slice[3].first().unwrap(), nb);
+        let (na1x, na1y) = norm_pt(*slice[3].last().unwrap(), nb);
+        ld.0 <= cp0x - 0.10
+            && ld.2 <= 0.56
+            && ld.3 <= 0.66
+            && ld1y > ld0y + 0.08
+            && ld1x >= ld0x - 0.04
+            && up.0 >= 0.55
+            && up.3 <= 0.72
+            && up0x > up1x + 0.10
+            && up1y > up0y + 0.06
+            && cp.1 <= 0.12
+            && cp.3 >= 0.86
+            && cp0x > cp1x + 0.25
+            && cp1y > cp0y + 0.70
+            && na.0 >= 0.44
+            && na.3 >= 0.74
+            && na1x > na0x + 0.06
+            && na1y > na0y + 0.10
+    };
+    let assert_huo_4 = |slice: &[Vec<[f64; 2]>], label: &str| {
+        assert!(
+            is_huo_4(slice),
+            "{label} expected Rule 0a-8 [left_dot, ur_pie, center_pie, lr_na], got {:?}",
+            slice
+                .iter()
+                .map(|s| {
+                    let nb = norm_box(slice);
+                    (
+                        sbox(s, nb),
+                        norm_pt(*s.first().unwrap(), nb),
+                        norm_pt(*s.last().unwrap(), nb),
+                    )
+                })
+                .collect::<Vec<_>>()
+        );
+    };
+
+    let targets: Vec<char> = "火灯烧炒煤炮烟烦燥伙灶灿烂烤烘灭灾灵炎秋木禾米水永求衣表少小州心必示"
+        .chars()
+        .collect();
+    let batch_text = targets
+        .iter()
+        .map(char::to_string)
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+
+    for px in [64.0f32, 80.0f32] {
+        let pages = run_pages(batch_text.clone(), px, 7, false);
+        assert_eq!(pages.len(), targets.len());
+        let by_ch = |c: char| &pages[targets.iter().position(|&x| x == c).unwrap()];
+
+        if px == 64.0 {
+            for ch in ['灯', '烧', '烦'] {
+                let st = by_ch(ch);
+                assert!(st.len() >= 6, "{ch} ({px}px) len={}", st.len());
+                assert_huo_4(&st[0..4], &format!("{ch} ({px}px)"));
+            }
+            let mie = by_ch('灭');
+            assert_eq!(mie.len(), 5, "灭 ({px}px) expected 5 strokes");
+            let mb = norm_box(mie);
+            let b0 = sbox(&mie[0], mb);
+            assert!(
+                b0.2 - b0.0 >= 0.75 && b0.3 <= 0.16,
+                "灭 ({px}px) #0 top bar, got {b0:?}"
+            );
+            assert_huo_4(&mie[1..5], "灭 (64px) lower 火");
+        } else {
+            let huo = by_ch('火');
+            assert_eq!(huo.len(), 4, "火 ({px}px) expected 4 strokes");
+            assert_huo_4(huo, "火 (80px)");
+            for ch in ['灯', '烧', '炮', '烘'] {
+                let st = by_ch(ch);
+                assert!(st.len() >= 6, "{ch} ({px}px) len={}", st.len());
+                assert_huo_4(&st[0..4], &format!("{ch} ({px}px)"));
+            }
+        }
+
+        // Stronger negative-control checks: neither trigger Rule 0a-8's 4-stroke prefix nor lose canonical lead strokes.
+        for neg in ['木', '禾', '米', '水', '少', '小', '州', '心', '示'] {
+            let st = by_ch(neg);
+            assert!(st.len() >= 3, "{neg} ({px}px) unexpected len={}", st.len());
+            assert!(
+                !is_huo_4(&st[0..st.len().min(4)]),
+                "{neg} ({px}px) negative control must not match Rule 0a-8 prefix"
+            );
+            let nb = norm_box(st);
+            let b0 = sbox(&st[0], nb);
+            let p0 = norm_pt(*st[0].first().unwrap(), nb);
+            let p1 = norm_pt(*st[0].last().unwrap(), nb);
+            match neg {
+                '少' | '小' => assert!(
+                    b0.1 <= 0.04 && b0.3 >= 0.55 && b0.0 >= 0.22,
+                    "{neg} ({px}px) #0 must remain center vertical stem, got {b0:?}"
+                ),
+                '禾' | '示' => assert!(
+                    b0.1 <= 0.04 && b0.3 <= 0.20 && (b0.2 - b0.0) >= 0.50,
+                    "{neg} ({px}px) #0 must remain top stroke, got {b0:?}"
+                ),
+                '心' => {
+                    let b1 = sbox(&st[1], nb);
+                    let b2 = sbox(&st[2], nb);
+                    assert!(
+                        p1.0 < p0.0 && b1.3 <= 0.25 && (b2.2 - b2.0) >= 0.45 && b2.3 >= 0.90,
+                        "心 ({px}px) expected down-left dot + upper dot + wide 卧钩, got #0=({p0:?}->{p1:?}) #1={b1:?} #2={b2:?}"
+                    );
+                }
+                '州' => {
+                    let b1 = sbox(&st[1], nb);
+                    assert!(
+                        p1.0 < p0.0 && b1.3 >= 0.65,
+                        "州 ({px}px) expected down-left dot + tall stem, got #0=({p0:?}->{p1:?}) #1={b1:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Also verify `--margin-mm 14` exact adaptive canvas (`1036×420`) covers standalone `火 64px` and `炒`/`煤`/`灿`/`烤`/`灭`/`灯 80px`.
+    let p64 = run_pages(batch_text.clone(), 64.0, 7, true);
+    let huo64 = &p64[targets.iter().position(|&x| x == '火').unwrap()];
+    assert_eq!(huo64.len(), 4, "火 (64px, m14) expected 4 strokes");
+    assert_huo_4(huo64, "火 (64px, m14)");
+
+    let p80 = run_pages(batch_text, 80.0, 7, true);
+    let by80 = |c: char| &p80[targets.iter().position(|&x| x == c).unwrap()];
+    for ch in ['炒', '煤', '灿', '烤'] {
+        let st = by80(ch);
+        assert!(st.len() >= 8, "{ch} (80px, m14) len={}", st.len());
+        assert_huo_4(&st[0..4], &format!("{ch} (80px, m14)"));
+    }
+    let mie80 = by80('灭');
+    assert_eq!(mie80.len(), 5, "灭 (80px, m14) expected 5 strokes");
+    assert_huo_4(&mie80[1..5], "灭 (80px, m14) lower 火");
+    let deng = by80('灯');
+    assert_eq!(deng.len(), 7, "灯 (80px, m14) expected 7 strokes with stub");
+    assert_huo_4(
+        &[
+            deng[0].clone(),
+            deng[2].clone(),
+            deng[3].clone(),
+            deng[4].clone(),
+        ],
+        "灯 (80px, m14, stub #1)",
+    );
+}

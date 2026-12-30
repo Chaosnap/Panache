@@ -21,7 +21,7 @@ dependencies:
   ffi: ^2.1.4
   handwriting_assets:
     path: ../assets
-  file_picker: ^10.3.10
+  file_picker: ^11.0.3
   file_saver: ^0.7.0
   path_provider: ^2.1.5
   shared_preferences: ^2.5.6

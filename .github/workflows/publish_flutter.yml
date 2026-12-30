@@ -73,7 +73,7 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.flutter_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: flutter-release-plan
           path: release-plan
@@ -153,7 +153,7 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.flutter_sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: flutter-release-plan
           path: release-plan
@@ -265,11 +265,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: flutter-release-plan
           path: release-plan
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: flutter-package-*
           path: release-assets

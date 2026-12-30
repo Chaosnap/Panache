@@ -107,7 +107,7 @@ jobs:
           python-version: "3.12"
       - run: python -m unittest discover -s scripts/tests -p test_web_build_version.py
       - run: python scripts/build-flutter-web.py
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - run: node --test scripts/tests/test-flutter-release.cjs

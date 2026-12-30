@@ -43,7 +43,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           ANDROID_SIGNING_READY: ${{ secrets.HANDWRITING_ANDROID_KEYSTORE_BASE64 != '' && secrets.HANDWRITING_ANDROID_STORE_PASSWORD != '' && secrets.HANDWRITING_ANDROID_KEY_ALIAS != '' && secrets.HANDWRITING_ANDROID_KEY_PASSWORD != '' }}
         run: node scripts/release-plan.cjs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.plan.outputs.tag != ''
         with:
           name: flutter-release-plan
@@ -126,7 +126,7 @@ jobs:
           set -euo pipefail
           PACKAGE="$(find target/desktop-package -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print -quit)"
           node scripts/flutter-release.cjs stage release-plan/Flutter-source.json release-assets "$TARGET_PLATFORM" "$PACKAGE"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flutter-package-${{ matrix.platform }}
           path: release-assets/
@@ -238,7 +238,7 @@ jobs:
           for ABI in arm64-v8a x86_64; do
             node scripts/flutter-release.cjs stage release-plan/Flutter-source.json release-assets "android-${ABI}" "app/build/app/outputs/flutter-apk/app-${ABI}-release.apk"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: flutter-package-android-split
           path: release-assets/

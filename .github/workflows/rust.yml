@@ -81,7 +81,7 @@ jobs:
           cd app
           flutter test --dart-define=LIVE_API_BASE=http://127.0.0.1:5006 \
             --dart-define=DESKTOP_BACKEND_EXECUTABLE="$GITHUB_WORKSPACE/target/service-package/handwriting-server"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: handwriting-rust-linux
           path: target/service-package/

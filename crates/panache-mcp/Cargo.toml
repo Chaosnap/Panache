@@ -9,7 +9,7 @@ publish.workspace = true
 handwriting-core = { workspace = true, features = ["local-fonts"] }
 tokio = { workspace = true, features = ["sync"] }
 rquickjs = "0.14"
-sha2 = "0.10.9"
+sha2 = "0.11.1"
 serde.workspace = true
 serde_json = "1"
 rmcp = { version = "3.11", features = ["transport-io"] }

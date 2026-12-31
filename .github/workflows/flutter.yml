@@ -72,7 +72,7 @@ jobs:
         working-directory: .
         shell: pwsh
         run: ./scripts/test-desktop-updater.ps1
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Verify package layout and native launcher
@@ -102,7 +102,7 @@ jobs:
         working-directory: app
       - run: flutter test
         working-directory: app
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: python -m unittest discover -s scripts/tests -p test_web_build_version.py
@@ -122,7 +122,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: subosito/flutter-action@v2
